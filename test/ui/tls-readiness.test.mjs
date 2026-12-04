@@ -161,6 +161,7 @@ function sampleSettings(dispatchConfigured = false) {
     notifications: { enabled: false, email_to: 'ops@example.com', weekly_digest_day_utc: 1, immediate_alerts: true, recovery_alerts: true },
     thresholds: { expiry_warning_days: 21, expiry_critical_days: 7, stale_after_hours: 36, failure_streak_threshold: 2, detailed_retention_days: 180, internal_target_date: '2027-02-15' },
     milestones: [],
+    scan_schedule: { cron: '23 5 * * *', label: 'Daily 05:23 UTC', workflow_file: '.github/workflows/tls-observatory.yml', workflow_name: 'tls cryptographic readiness scan' },
     probe_ingest_configured: true,
     email_binding_configured: true,
     github_dispatch_configured: dispatchConfigured,
@@ -221,6 +222,20 @@ test('TLS readiness shell uses the exact CFLab favicon and embeds no private inv
   assert.equal(html.includes('collectingnichols'), false, 'shell must not embed private project names');
 });
 
+test('scan schedule metadata stays reconciled with GitHub Actions cron and is not hardcoded in dashboard.js', () => {
+  const workflow = readFileSync(new URL('../../.github/workflows/tls-observatory.yml', import.meta.url), 'utf8');
+  const policySource = readFileSync(new URL('../../src/tls/policy.ts', import.meta.url), 'utf8');
+  const dashboardSource = readFileSync(new URL('../../src/tls/dashboard.js', import.meta.url), 'utf8');
+
+  const cronMatch = /cron:\s*'([^']+)'/.exec(workflow);
+  assert.ok(cronMatch, 'tls-observatory.yml must define a cron schedule');
+  const workflowCron = cronMatch[1];
+  assert.ok(policySource.includes(`cron: '${workflowCron}'`), `DEFAULT_SCAN_SCHEDULE must match workflow cron '${workflowCron}'`);
+  assert.equal(dashboardSource.includes('06:00 UTC'), false, 'dashboard must not hardcode 06:00 UTC');
+  assert.equal(dashboardSource.includes('05:23 UTC'), false, 'dashboard must not hardcode 05:23 UTC');
+  assert.equal(dashboardSource.includes('tls-observatory.yml'), false, 'dashboard must read workflow_file from API metadata');
+});
+
 test('0014_tls_observatory.sql is classified additive-safe by the D1 migration gate', () => {
   const sql = readFileSync(new URL('../../migrations/0014_tls_observatory.sql', import.meta.url), 'utf8');
   const res = classifyMigration(sql);
@@ -238,9 +253,10 @@ test('dashboard renders executive summary with denominators, escapes XSS, uses c
   assert.ok(summaryText.includes('42 probe-insufficient'), 'must expose MTC probe-insufficient count');
   assert.ok(summaryText.includes('Not a TLS failure'), 'MTC probe limitation must not be presented as operational failure');
 
-  // Rescan button stays hidden when github_dispatch_configured is false
+  // Rescan button stays hidden when github_dispatch_configured is false, and pill reflects API scan_schedule
   assert.equal(window.document.getElementById('btn-rescan').hidden, true);
   assert.equal(window.document.getElementById('rescan-mode-pill').hidden, false);
+  await waitFor(() => window.document.getElementById('rescan-mode-pill').textContent.includes('Daily 05:23 UTC'));
 
   // Switch to Endpoints tab and verify compact 7-column layout & concise display names
   window.document.getElementById('tabbtn-endpoints').click();

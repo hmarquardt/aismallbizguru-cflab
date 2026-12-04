@@ -186,6 +186,36 @@ them. Alerts are deterministic thresholds from stored data; an AI model is never
 * See [BITCOIN-SIGNALS.md](docs/BITCOIN-SIGNALS.md) for the sources, the funding
   conventions, provisioning, and operations.
 
+## UI engineering and visual verification standard
+
+All CF Lab dashboards and operational consoles (`src/console/`, `src/tls/`,
+`src/bitcoin-signals/`, `analytics-ui/`, and future modules) must follow
+[UI-ENGINEERING-STANDARD.md](docs/UI-ENGINEERING-STANDARD.md):
+
+* **Visual verification is mandatory for UI changes.** Passing unit or happy-dom
+  tests is not sufficient. Render changed views in a real browser (e.g.,
+  Playwright Chromium) with realistic worst-case data lengths and visually
+  inspect screenshots before deploying.
+* **Responsive viewport matrix:** Verify `0px` document horizontal overflow
+  across all seven viewports (`2560×1440`, `1920×1080`, `1440×900`, `1280×800`,
+  `1024×768`, `768×1024`, and `390×844`), with `0px` default table clipping at
+  `>= 1024px` and intentional compact stacked cards at `<= 768px`.
+* **Measurable information density:** Keep default operational tables to 5–8
+  compact columns targeting **48–72px** desktop row heights, concise display
+  labels (preserving verbatim originals in tooltips, details, and exports), and
+  zero paragraphs of operator instructions inside table cells.
+* **No hardcoded operational metadata or shell leaks:** Load schedules,
+  workflow references, and inventory dynamically from authenticated APIs; keep
+  static HTML shells free of live hostnames or private identifiers; escape all
+  rendered strings against XSS.
+* **Accessibility and honest status semantics:** Support keyboard navigation
+  (tablist arrows, `Escape` drawer dismissal with focus restore), visible focus
+  indicators, explicit denominators/unknowns, honest sparse-data states, and
+  accurate rendering of unconfigured optional controls.
+* **Sanitize committed screenshots:** Because this repository is public, any
+  screenshots preserved in `docs/` or CI artifacts must use sanitized synthetic
+  fixtures with zero credentials, personal emails, or sensitive hostnames.
+
 ## Commands
 
 Local development and validation are always safe and never deploy:

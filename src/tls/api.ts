@@ -15,6 +15,7 @@ import {
   evaluateTlsAlerts,
   loadNotificationSettings,
   loadOperationalMilestones,
+  loadScanSchedule,
   saveTlsSetting,
   validateNotificationSettings,
   validateOperationalMilestones,
@@ -370,16 +371,18 @@ tlsAdminRoutes.delete('/acknowledgments/:id', async c => {
 });
 
 tlsAdminRoutes.get('/settings', async c => {
-  const [notifications, thresholds, milestones] = await Promise.all([
+  const [notifications, thresholds, milestones, scan_schedule] = await Promise.all([
     loadNotificationSettings(c.env.DB),
     loadThresholds(c.env.DB),
     loadOperationalMilestones(c.env.DB),
+    loadScanSchedule(c.env.DB),
   ]);
   const rescans = await c.env.DB.prepare('SELECT * FROM tls_rescan_requests ORDER BY created_at DESC LIMIT 10').all();
   return c.json({
     notifications,
     thresholds,
     milestones,
+    scan_schedule,
     probe_ingest_configured: Boolean(c.env.TLS_PROBE_INGEST_TOKEN && c.env.TLS_PROBE_INGEST_TOKEN.length >= 16),
     email_binding_configured: Boolean(c.env.EMAIL),
     github_dispatch_configured: Boolean(c.env.TLS_GITHUB_DISPATCH_TOKEN && c.env.TLS_GITHUB_REPO),

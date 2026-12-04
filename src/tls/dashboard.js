@@ -390,7 +390,7 @@ const TLS_BODY = `
     <div class="page-head-meta">
       <span class="policy-pill" id="policy-badge">Policy loading…</span>
       <button type="button" class="btn btn-primary btn-small" id="btn-rescan" hidden>Trigger rescan</button>
-      <span class="policy-pill" id="rescan-mode-pill" title="Daily automated scans run via GitHub Actions. Configure TLS_GITHUB_DISPATCH_TOKEN to enable one-click UI dispatch.">Scheduled scan · Daily 06:00 UTC</span>
+      <span class="policy-pill" id="rescan-mode-pill" title="Automated scans run via GitHub Actions on the configured schedule. Configure TLS_GITHUB_DISPATCH_TOKEN to enable one-click UI dispatch.">Scheduled scan</span>
       <button type="button" class="btn btn-secondary btn-small" id="btn-export-json">Export JSON</button>
       <button type="button" class="btn btn-secondary btn-small" id="btn-export-csv">Export CSV</button>
       <button type="button" class="btn btn-secondary btn-small" id="btn-reload">Reload</button>
@@ -840,13 +840,24 @@ export const TLS_SCRIPT = `
     return '<span class="'+cls+'">'+esc(fmtShortDate(ep.leaf_not_after))+(dStr?' · '+esc(dStr):'')+'</span>';
   }
 
+  function getScanSchedule(){
+    return (state.settings&&state.settings.scan_schedule)||{cron:'',label:'Configured schedule',workflow_file:'configured GitHub Actions workflow',workflow_name:'TLS readiness workflow'};
+  }
+
   function syncRescanControls(){
     var enabled=Boolean(state.settings&&state.settings.github_dispatch_configured);
     var topBtn=document.getElementById('btn-rescan');
     var topPill=document.getElementById('rescan-mode-pill');
     var singleBtn=document.getElementById('btn-rescan-single');
     if(topBtn)topBtn.hidden=!enabled;
-    if(topPill)topPill.hidden=enabled;
+    if(topPill){
+      topPill.hidden=enabled;
+      var sched=state.settings&&state.settings.scan_schedule;
+      if(sched&&sched.label){
+        topPill.textContent='Scheduled scan · '+sched.label;
+        topPill.title='Automated scan schedule ('+(sched.cron||sched.label)+') via '+(sched.workflow_file||'GitHub Actions')+'. Configure TLS_GITHUB_DISPATCH_TOKEN to enable one-click UI dispatch.';
+      }
+    }
     if(singleBtn)singleBtn.hidden=!enabled;
   }
 
@@ -1442,8 +1453,9 @@ export const TLS_SCRIPT = `
         +'<button type="submit" class="btn btn-secondary btn-small">Record acknowledgment</button></form><div id="ack-msg" class="msg" style="margin-top:8px"></div></div>';
 
       if(!(state.settings&&state.settings.github_dispatch_configured)){
+        var sched=getScanSchedule();
         html+='<div class="drawer-section"><h3>Manual single-endpoint rescan</h3>'
-          +'<p class="hint">Run via GitHub Actions <code>tls-observatory.yml</code> (<code>workflow_dispatch</code> with hostname <code>'+esc(d.endpoint.hostname)+'</code>) or CLI:</p>'
+          +'<p class="hint">Run via GitHub Actions <code>'+esc(sched.workflow_file)+'</code> (<code>workflow_dispatch</code> with hostname <code>'+esc(d.endpoint.hostname)+'</code>) or CLI:</p>'
           +'<pre class="report-box" style="padding:8px 10px;margin-top:6px">node scripts/tls/probe.mjs --host '+esc(d.endpoint.hostname)+' --api-url '+esc(location.origin)+' --submit</pre></div>';
       }
 
@@ -1785,19 +1797,20 @@ export const TLS_SCRIPT = `
     var pillEl=document.getElementById('rescan-dispatch-pill');
     var bodyEl=document.getElementById('rescan-status-body');
     if(!pillEl||!bodyEl)return;
+    var sched=(st&&st.scan_schedule)||getScanSchedule();
     if(st.github_dispatch_configured){
       pillEl.textContent='GitHub dispatch enabled';
       pillEl.className='pill pill-ok';
       bodyEl.innerHTML='<div class="btn-row"><button type="button" class="btn btn-primary btn-small" id="btn-settings-rescan">Trigger full portfolio rescan</button>'
-        +'<span class="hint">Dispatches <code>tls-observatory.yml</code> via GitHub Actions (rate-limited to 4/hour).</span></div>';
+        +'<span class="hint">Dispatches <code>'+esc(sched.workflow_file)+'</code> via GitHub Actions (rate-limited to 4/hour). Scheduled cadence: <strong>'+esc(sched.label)+'</strong>'+(sched.cron?' (<code>'+esc(sched.cron)+'</code>)':'')+'.</span></div>';
       document.getElementById('btn-settings-rescan').addEventListener('click',function(){triggerRescan(null)});
     }else{
       pillEl.textContent='Scheduled · Manual via GH Actions';
       pillEl.className='pill pill-info';
       bodyEl.innerHTML='<div class="callout callout-info" style="margin-bottom:0"><div class="callout-body">'
         +'<div class="callout-title">One-click UI rescan dispatch is not configured (optional)</div>'
-        +'<div class="callout-detail">Scheduled scans run automatically every day at <strong>06:00 UTC</strong> via GitHub Actions. '
-        +'To run an immediate scan without configuring a Worker-to-GitHub token, trigger <code>.github/workflows/tls-observatory.yml</code> via GitHub Actions <strong>Run workflow</strong> (<code>workflow_dispatch</code>), or execute locally:<br>'
+        +'<div class="callout-detail">Scheduled scans run automatically on cadence <strong>'+esc(sched.label)+'</strong>'+(sched.cron?' (cron <code>'+esc(sched.cron)+'</code>)':'')+' via GitHub Actions. '
+        +'To run an immediate scan without configuring a Worker-to-GitHub token, trigger <code>'+esc(sched.workflow_file)+'</code> via GitHub Actions <strong>Run workflow</strong> (<code>workflow_dispatch</code>), or execute locally:<br>'
         +'<code>node scripts/tls/probe.mjs --api-url '+esc(location.origin)+' --submit</code></div>'
         +'</div></div>';
     }

@@ -205,3 +205,44 @@ TLS_PROBE_INGEST_TOKEN=... node scripts/tls/probe.mjs \
 | Older OpenSSL runner without ML-KEM | Probe records `supports_pq_kex_probe: false`; compliance engine reports `unsupported_by_probe` rather than falsely claiming `classical_only`. | Upgrade runner Node.js to v24+ (OpenSSL 3.5+). |
 | MTC handshake capability unavailable | Probe records `supports_mtc_handshake: false`; engine reports `probe_insufficient` (never `noncompliant`). | Extend `scripts/tls/probe.mjs` when an OpenSSL/BoringSSL/Go TLS client supporting `draft-ietf-plants-merkle-tree-certs` reaches production. |
 | Backup or Bitcoin Signals interference | Isolated `tls_*` tables with acyclic FKs; daily cron wrapped in independent `.catch()`. | Verified by `npm run test:backup` and `npm test`. |
+
+---
+
+## Dashboard UI Refinement & Visual Evidence
+
+The observatory dashboard (`src/tls/dashboard.js`) follows [UI-ENGINEERING-STANDARD.md](UI-ENGINEERING-STANDARD.md):
+
+* **Scan schedule single source of truth:** `/api/admin/tls/settings` returns `scan_schedule` (from `tls_settings.scan_schedule` or `DEFAULT_SCAN_SCHEDULE` in `src/tls/policy.ts`, parity-tested against `.github/workflows/tls-observatory.yml` `cron: '23 5 * * *'` = **Daily 05:23 UTC**). The UI contains no hardcoded cron times or workflow names.
+* **Compact 7-column Endpoint Inventory:** Replaced the initial 12-column table (299px avg / 390px max desktop rows with character-by-character CA wrapping and clipped operator instructions) with a fixed-proportion 7-column operational table (uniform **54px** desktop rows, `0px` overflow at `1024px–2560px`), correlated incident banner with one-click filtering, optional `All columns` sticky-hostname technical view, accessible slide-over Endpoint Detail Drawer, and compact mobile cards (`<= 768px`).
+
+Representative **sanitized** before-and-after screenshots (rendered with synthetic `example-portfolio.com` / `operator@example.com` fixtures — no credentials, personal emails, or private infrastructure exposed):
+
+| View | Capture |
+| --- | --- |
+| Endpoint Inventory — Before (`1440×900`, 12 cols, 299px avg row) | ![Endpoint Inventory Before](images/tls-observatory/before-endpoints-1440.png) |
+| Endpoint Inventory — After (`1440×900`, 7 cols, 54px rows) | ![Endpoint Inventory After](images/tls-observatory/after-endpoints-1440.png) |
+| Executive Summary — After (`1440×900`) | ![Executive Summary After](images/tls-observatory/after-overview-1440.png) |
+| Endpoint Detail Drawer — After (`1440×900`) | ![Endpoint Detail Drawer After](images/tls-observatory/after-detail-1440.png) |
+| Endpoint Inventory Mobile Cards — After (`390×844`) | ![Endpoint Inventory Mobile After](images/tls-observatory/after-endpoints-390.png) |
+
+---
+
+## Unattended Operational Commissioning Checklist
+
+Automated Vitest coverage (`test/tls/api.test.ts`) verifies multi-day `tls_daily_summaries` accumulation, `stale-monitoring` alert opening after `stale_after_hours`, `summaryView.probe_health.stale === true`, and automatic resolution upon fresh scheduled ingestion. Before declaring live operational commissioning complete, confirm the first unattended scheduled GitHub Actions run (`23 5 * * *` = **05:23 UTC**) and multi-day accumulation with these read-only checks:
+
+```bash
+# 1. Confirm an unattended `schedule` run completed successfully
+gh run list --workflow tls-observatory.yml --event schedule --limit 5
+
+# 2. Confirm 2+ distinct daily summary rows accumulated in production D1
+npx wrangler d1 execute cflab --remote --command \
+  "SELECT summary_day, total_eligible, validity_valid, policy_compliant, policy_noncompliant, pq_kex_verified FROM tls_daily_summaries ORDER BY summary_day DESC LIMIT 7;"
+
+# 3. Confirm scheduled trigger recorded and no stale-monitoring alert is open
+npx wrangler d1 execute cflab --remote --command \
+  "SELECT id, trigger, status, started_at, targets_succeeded, targets_total FROM tls_probe_runs ORDER BY started_at DESC LIMIT 5;"
+npx wrangler d1 execute cflab --remote --command \
+  "SELECT rule_id, status, severity, first_detected_at, last_seen_at FROM tls_alerts WHERE rule_id = 'stale-monitoring';"
+```
+

@@ -466,4 +466,79 @@ describe('TLS Observatory API, persistence, auth, alerting, and recovery', () =>
     });
     expect(rev.status).toBe(200);
   });
+
+  it('accumulates multi-day historical summaries and detects/recovers stale probe monitoring', async () => {
+    const admin = await seedUser(true);
+    const { evaluateTlsAlerts } = await import('../../src/tls/alerts');
+    const { summaryView } = await import('../../src/tls/queries');
+
+    // Day 1 scheduled run
+    const r1 = await req('/api/tls/ingest', {
+      method: 'POST',
+      token: PROBE_SECRET,
+      body: {
+        run_id: 'sched-day-1',
+        probe_location: 'github-actions-ubuntu-24.04',
+        probe_version: '1.0.0',
+        capabilities: { supports_hybrid_mlkem: true, supports_mtc_handshake: false, supports_pq_auth_verification: false },
+        trigger: 'scheduled',
+        started_at: '2026-12-05T05:23:00.000Z',
+        observations: [
+          makeObservation({ hostname: 'cflab.aismallbizguru.com', observed_at: '2026-12-05T05:23:10.000Z' }),
+        ],
+      },
+    });
+    expect(r1.status).toBe(201);
+
+    // 40 hours later (> default 36h stale_after_hours) — stale detection triggers
+    const staleNow = new Date('2026-12-06T21:23:00.000Z');
+    await evaluateTlsAlerts(rawBindings, { now: staleNow });
+    const staleAlert = await rawBindings.DB.prepare(
+      "SELECT status, severity, title FROM tls_alerts WHERE rule_id = 'stale-monitoring' AND status = 'open'",
+    ).first<{ status: string; severity: string; title: string }>();
+    expect(staleAlert?.status).toBe('open');
+    expect(staleAlert?.severity).toBe('warning');
+
+    const staleSummary = await summaryView(rawBindings.DB, staleNow);
+    expect(staleSummary.probe_health.stale).toBe(true);
+
+    // Day 2 fresh scheduled run — accumulates 2nd daily summary and resolves stale-monitoring alert
+    const r2 = await req('/api/tls/ingest', {
+      method: 'POST',
+      token: PROBE_SECRET,
+      body: {
+        run_id: 'sched-day-2',
+        probe_location: 'github-actions-ubuntu-24.04',
+        probe_version: '1.0.0',
+        capabilities: { supports_hybrid_mlkem: true, supports_mtc_handshake: false, supports_pq_auth_verification: false },
+        trigger: 'scheduled',
+        started_at: '2026-12-07T05:23:00.000Z',
+        observations: [
+          makeObservation({ hostname: 'cflab.aismallbizguru.com', observed_at: '2026-12-07T05:23:10.000Z' }),
+        ],
+      },
+    });
+    expect(r2.status).toBe(201);
+    await evaluateTlsAlerts(rawBindings, { now: new Date('2026-12-07T05:24:00.000Z') });
+
+    const resolvedStale = await rawBindings.DB.prepare(
+      "SELECT status FROM tls_alerts WHERE rule_id = 'stale-monitoring'",
+    ).first<{ status: string }>();
+    expect(resolvedStale?.status).toBe('resolved');
+
+    const trends = await (await req('/api/admin/tls/trends?days=30', { token: admin.token })).json<{
+      points: { summary_day: string; total_eligible: number }[];
+    }>();
+    const days = trends.points.map(p => p.summary_day);
+    expect(days).toContain('2026-12-05');
+    expect(days).toContain('2026-12-07');
+
+    // Settings exposes non-hardcoded scan_schedule matching workflow cron
+    const settings = await (await req('/api/admin/tls/settings', { token: admin.token })).json<{
+      scan_schedule: { cron: string; label: string; workflow_file: string };
+    }>();
+    expect(settings.scan_schedule.cron).toBe('23 5 * * *');
+    expect(settings.scan_schedule.label).toBe('Daily 05:23 UTC');
+    expect(settings.scan_schedule.workflow_file).toBe('.github/workflows/tls-observatory.yml');
+  });
 });

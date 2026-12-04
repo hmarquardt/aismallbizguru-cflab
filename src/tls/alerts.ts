@@ -12,13 +12,14 @@ import { sendTransactionalEmail } from '../auth/email';
 import {
   DEFAULT_NOTIFICATION_SETTINGS,
   DEFAULT_OPERATIONAL_MILESTONES,
+  DEFAULT_SCAN_SCHEDULE,
   DEFAULT_THRESHOLDS,
   MIGRATION_TIMELINE,
   daysUntilDate,
   isInsideDeadlineReviewWindow,
 } from './policy';
 import { loadActivePolicy, loadThresholds, pruneDetailedObservations } from './storage';
-import type { ComplianceThresholds, NotificationSettings, OperationalMilestone } from './types';
+import type { ComplianceThresholds, NotificationSettings, OperationalMilestone, ScanScheduleConfig } from './types';
 
 export type TlsAlertRuleId =
   | 'invalid-certificate'
@@ -56,6 +57,40 @@ export async function loadOperationalMilestones(db: D1Database): Promise<Operati
     return parsed as OperationalMilestone[];
   } catch {
     return [...DEFAULT_OPERATIONAL_MILESTONES];
+  }
+}
+
+export function formatCronScheduleLabel(cron: string): string {
+  const parts = cron.trim().split(/\s+/);
+  if (parts.length === 5 && /^\d{1,2}$/.test(parts[0]!) && /^\d{1,2}$/.test(parts[1]!) && parts[2] === '*' && parts[3] === '*' && parts[4] === '*') {
+    const min = Number(parts[0]);
+    const hour = Number(parts[1]);
+    if (min >= 0 && min <= 59 && hour >= 0 && hour <= 23) {
+      return `Daily ${String(hour).padStart(2, '0')}:${String(min).padStart(2, '0')} UTC`;
+    }
+  }
+  return `Cron (${cron.trim()}) UTC`;
+}
+
+export async function loadScanSchedule(db: D1Database): Promise<ScanScheduleConfig> {
+  const row = await db.prepare("SELECT value_json FROM tls_settings WHERE key = 'scan_schedule'")
+    .first<{ value_json: string }>();
+  if (!row) return { ...DEFAULT_SCAN_SCHEDULE };
+  try {
+    const parsed = JSON.parse(row.value_json);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ...DEFAULT_SCAN_SCHEDULE };
+    const p = parsed as Partial<ScanScheduleConfig>;
+    const cron = typeof p.cron === 'string' && p.cron.trim() ? p.cron.trim() : DEFAULT_SCAN_SCHEDULE.cron;
+    const label = typeof p.label === 'string' && p.label.trim() ? p.label.trim() : formatCronScheduleLabel(cron);
+    const workflow_file = typeof p.workflow_file === 'string' && p.workflow_file.trim()
+      ? p.workflow_file.trim()
+      : DEFAULT_SCAN_SCHEDULE.workflow_file;
+    const workflow_name = typeof p.workflow_name === 'string' && p.workflow_name.trim()
+      ? p.workflow_name.trim()
+      : DEFAULT_SCAN_SCHEDULE.workflow_name;
+    return { cron, label, workflow_file, workflow_name };
+  } catch {
+    return { ...DEFAULT_SCAN_SCHEDULE };
   }
 }
 

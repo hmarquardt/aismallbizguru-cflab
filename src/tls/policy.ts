@@ -5,11 +5,19 @@
 // experimental standards, and provider commitments. Provider announcements in
 // `tls_provider_intel` NEVER mutate executable rules automatically.
 
-import type { ComplianceThresholds, NotificationSettings, OperationalMilestone, PolicyDefinition } from './types';
+import type { ComplianceThresholds, NotificationSettings, OperationalMilestone, PolicyDefinition, ScanScheduleConfig } from './types';
 
 export const CURRENT_POLICY_VERSION = '2026-12-04.1';
 export const INTERNAL_REMEDIATION_TARGET = '2027-02-15';
 export const GOOGLE_ENFORCEMENT_DEADLINE = '2027-03-15';
+
+// Must match `.github/workflows/tls-observatory.yml` (enforced by automated parity test).
+export const DEFAULT_SCAN_SCHEDULE: ScanScheduleConfig = {
+  cron: '23 5 * * *',
+  label: 'Daily 05:23 UTC',
+  workflow_file: '.github/workflows/tls-observatory.yml',
+  workflow_name: 'tls cryptographic readiness scan',
+};
 
 export const DEFAULT_OPERATIONAL_MILESTONES: readonly OperationalMilestone[] = [
   {

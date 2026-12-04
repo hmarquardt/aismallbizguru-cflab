@@ -197,6 +197,13 @@ export interface OperationalMilestone {
   action: string;
 }
 
+export interface ScanScheduleConfig {
+  cron: string;
+  label: string;
+  workflow_file: string;
+  workflow_name: string;
+}
+
 export interface AssessmentResult {
   policy_version: string;
   evaluated_at: string;

@@ -8,7 +8,7 @@
 // Deliberately absent: any delete operation. The backup tooling cannot remove a
 // backup even if it is asked to.
 
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 
 const UNSIGNED_PAYLOAD = 'UNSIGNED-PAYLOAD';
 
@@ -77,19 +77,23 @@ export function signRequest({ method, path, query, headers, payloadHash, accessK
 //
 // Idempotent reads (list, head, get) retry transient failures — 5xx, 429, and
 // network errors — because a single blip in a long mirror run should not cost the
-// whole run. Writes are deliberately single-shot: a retried PUT whose first
-// attempt actually succeeded would be refused as an overwrite, so a failed write
-// fails the run, and the next run resumes from the objects that are already
-// mirrored.
+// whole run. Writes retry only with an atomic create-only condition and a
+// per-operation write ID; a lost response can be reconciled without overwriting
+// a backup or mistaking another writer's object for our own.
 export function createR2Client({ accountId, bucket, accessKeyId, secretAccessKey, fetchImpl = fetch, region = 'auto', clock = () => new Date(), readOnly = false, maxAttempts = 3, wait = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   if (!accountId || !bucket) throw new Error('an R2 client needs an account id and a bucket');
   const host = `${accountId}.r2.cloudflarestorage.com`;
 
-  async function request({ method, key = '', query, body, contentType }) {
+  async function request({ method, key = '', query, body, contentType, writeId }) {
     const payload = body === undefined ? '' : body;
     const payloadHash = sha256Hex(payload);
     const headers = { host, 'x-amz-content-sha256': payloadHash };
     if (contentType) headers['content-type'] = contentType;
+    if (method === 'PUT') {
+      if (!writeId) throw new Error('PUT requires a create-only write ID');
+      headers['if-none-match'] = '*';
+      headers['x-amz-meta-write-id'] = writeId;
+    }
     const signed = signRequest({
       method, path: `/${bucket}${key ? `/${key}` : ''}`, query, headers, payloadHash,
       accessKeyId, secretAccessKey, region, date: clock(),
@@ -110,15 +114,16 @@ export function createR2Client({ accountId, bucket, accessKeyId, secretAccessKey
     return response;
   }
 
-  // Retries only what is safe to repeat: reads and network-level failures.
+  // Retry reads and atomically create-only writes on transient failures.
   async function requestWithRetry(options) {
-    const retryable = options.method !== 'PUT';
+    const retryable = options.method !== 'PUT' || Boolean(options.writeId);
     let lastError;
     for (let attempt = 1; attempt <= (retryable ? maxAttempts : 1); attempt += 1) {
       try {
         const response = await request(options);
         if (retryable && attempt < maxAttempts && (response.status >= 500 || response.status === 429)) {
           lastError = new Error(`HTTP ${response.status}`);
+          await response.body?.cancel().catch(() => {});
           await wait(250 * attempt);
           continue;
         }
@@ -183,11 +188,22 @@ export function createR2Client({ accountId, bucket, accessKeyId, secretAccessKey
       return Buffer.from(await response.arrayBuffer());
     },
     // The only mutating operation, and it refuses to replace an existing object.
-    async putObject(key, body, { contentType = 'application/octet-stream', ifNoneMatch = true } = {}) {
+    async putObject(key, body, { contentType = 'application/octet-stream' } = {}) {
       if (readOnly) throw new Error(`refusing to write to ${bucket}: this client is read-only (production access must never write)`);
       const existing = await this.headObject(key);
       if (existing) throw new Error(`refusing to overwrite an existing backup object: ${bucket}/${key}`);
-      const response = await request({ method: 'PUT', key, body, contentType });
+      const writeId = randomUUID();
+      const response = await requestWithRetry({ method: 'PUT', key, body, contentType, writeId });
+      if (response.status === 412 || response.status === 409) {
+        // A retry may collide with our own committed write after a lost response.
+        // HEAD is evidence only when the unique write ID and size both match.
+        const head = await requestWithRetry({ method: 'HEAD', key });
+        if (head.status === 200 && head.headers.get('x-amz-meta-write-id') === writeId &&
+            head.headers.get('content-length') === String(Buffer.byteLength(body))) {
+          return { key, size: Buffer.byteLength(body), etag: (head.headers.get('etag') ?? '').replace(/"/g, '') };
+        }
+        throw new Error(`refusing to overwrite an existing backup object: ${bucket}/${key} (HTTP ${response.status})`);
+      }
       if (response.status !== 200) throw new Error(`R2 putObject ${key} failed: HTTP ${response.status} ${await response.text().catch(() => '')}`.trim());
       return { key, size: Buffer.byteLength(body), etag: (response.headers.get('etag') ?? '').replace(/"/g, '') };
     },

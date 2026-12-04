@@ -53,6 +53,8 @@ function fakeR2({ objects = {}, onPut } = {}) {
     if (method === 'GET') return key in store ? new Response(store[key], { status: 200 }) : new Response('missing', { status: 404 });
     if (method === 'PUT') {
       if (onPut) onPut(key, init.body);
+      assert.equal(init.headers['if-none-match'], '*');
+      assert.ok(init.headers['x-amz-meta-write-id']);
       if (key in store) return new Response('exists', { status: 412 });
       store[key] = init.body;
       return new Response(null, { status: 200 });
@@ -186,7 +188,7 @@ test('transient read failures are retried, but real errors are not', async () =>
   assert.equal(networkCalls, 2, 'a network blip is retried');
 });
 
-test('writes are single-shot so a failed write is never silently retried', async () => {
+test('persistent transient write failures exhaust the bounded retry budget and fail closed', async () => {
   let puts = 0;
   const fetchImpl = async (url, init = {}) => {
     if ((init.method ?? 'GET') === 'HEAD') return new Response(null, { status: 404 });
@@ -195,7 +197,7 @@ test('writes are single-shot so a failed write is never silently retried', async
   };
   const client = createR2Client({ accountId: 'acct', bucket: 'cflab-backups', accessKeyId: 'AK', secretAccessKey: 'SK', fetchImpl, wait: async () => {} });
   await assert.rejects(client.putObject('files/x', 'data'), /HTTP 500/);
-  assert.equal(puts, 1, 'the write is attempted once and the run fails, so the next run resumes');
+  assert.equal(puts, 3, 'persistent errors still fail the run after bounded retries');
 });
 
 test('a mirror key parses back into the digest and the production key', () => {
@@ -249,4 +251,71 @@ test('mirror verification detects corrupted or missing mirror objects', async ()
   const missing = await verifyMirror({ destination: clientFor(fakeR2()), manifest, log: () => {} });
   assert.equal(missing.ok, false);
   assert.match(missing.problems[0], /missing from the mirror/);
+});
+
+test('create-only PUT retries transient HTTP failures with a stable signed write ID', async () => {
+  const attempts = [];
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'HEAD') return new Response(null, { status: 404 });
+    assert.equal(init.method, 'PUT');
+    assert.equal(init.headers['if-none-match'], '*');
+    assert.match(init.headers.Authorization, /SignedHeaders=[^,]*if-none-match[^,]*x-amz-meta-write-id/);
+    attempts.push(init.headers['x-amz-meta-write-id']);
+    return new Response(null, { status: attempts.length === 1 ? 500 : attempts.length === 2 ? 429 : 200 });
+  };
+  const client = createR2Client({ accountId: 'acct', bucket: 'cflab-backups', accessKeyId: 'AK', secretAccessKey: 'SK', fetchImpl, wait: async () => {} });
+  assert.equal((await client.putObject('files/x', 'data')).size, 4);
+  assert.equal(attempts.length, 3);
+  assert.ok(attempts[0]);
+  assert.equal(new Set(attempts).size, 1);
+});
+
+test('a lost PUT response reconciles only its own committed object', async () => {
+  let committed;
+  let puts = 0;
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'HEAD') {
+      return committed ? new Response(null, { status: 200, headers: { 'x-amz-meta-write-id': committed, 'content-length': '4' } }) : new Response(null, { status: 404 });
+    }
+    assert.equal(init.headers['if-none-match'], '*');
+    puts += 1;
+    if (puts === 1) {
+      committed = init.headers['x-amz-meta-write-id'];
+      throw new Error('response lost after commit');
+    }
+    assert.equal(init.headers['x-amz-meta-write-id'], committed);
+    return new Response(null, { status: 412 });
+  };
+  const client = createR2Client({ accountId: 'acct', bucket: 'cflab-backups', accessKeyId: 'AK', secretAccessKey: 'SK', fetchImpl, wait: async () => {} });
+  assert.equal((await client.putObject('files/x', 'data')).size, 4);
+  assert.equal(puts, 2);
+});
+
+test('a competing writer after HEAD is never overwritten or reported as our success', async () => {
+  let heads = 0;
+  let puts = 0;
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'HEAD') {
+      heads += 1;
+      return heads === 1 ? new Response(null, { status: 404 }) : new Response(null, { status: 200, headers: { 'x-amz-meta-write-id': 'other-writer', 'content-length': '4' } });
+    }
+    assert.equal(init.headers['if-none-match'], '*');
+    puts += 1;
+    return new Response(null, { status: 412 });
+  };
+  const client = createR2Client({ accountId: 'acct', bucket: 'cflab-backups', accessKeyId: 'AK', secretAccessKey: 'SK', fetchImpl, wait: async () => {} });
+  await assert.rejects(client.putObject('files/x', 'data'), /refusing to overwrite/);
+  assert.equal(puts, 1);
+});
+
+test('permanent PUT errors are not retried', async () => {
+  let puts = 0;
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'HEAD') return new Response(null, { status: 404 });
+    puts += 1;
+    return new Response('denied', { status: 403 });
+  };
+  const client = createR2Client({ accountId: 'acct', bucket: 'cflab-backups', accessKeyId: 'AK', secretAccessKey: 'SK', fetchImpl, wait: async () => {} });
+  await assert.rejects(client.putObject('files/x', 'data'), /HTTP 403/);
+  assert.equal(puts, 1);
 });

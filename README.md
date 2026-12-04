@@ -47,6 +47,12 @@ npm run dev                  # http://127.0.0.1:8787/bitcoin-signals
 Provisioning, sources, funding conventions, alerts, and operations are documented
 in [BITCOIN-SIGNALS.md](docs/BITCOIN-SIGNALS.md).
 
+## TLS & Cryptographic Readiness
+
+`/tls-readiness` is a permanent portfolio observability dashboard inside the primary Worker covering TLS validity, announced browser certificate policies (including Chrome's March 15, 2027 ECDSA P-256 CA distrust, CA/B Forum SC-081v3, and Chrome Root Program v1.8), RFC 10024 hybrid post-quantum key exchange, post-quantum authentication, and Merkle Tree Certificate (MTC) readiness.
+
+Normalized TLS inspections are performed externally by the zero-dependency Node.js probe (`scripts/tls/probe.mjs`, scheduled via `.github/workflows/tls-observatory.yml`) and ingested idempotently into additive `tls_*` tables in the primary `cflab` D1 database. See [TLS-OBSERVATORY.md](docs/TLS-OBSERVATORY.md) for the discovery report, verified policy research, ADR, initial baseline, cost estimate, deployment/rollback plan, and operator runbook.
+
 ## Local development
 
 Prerequisites: Node.js 22.12+ (Node 24 LTS recommended), npm, and a platform supported by Wrangler/workerd. Local development and tests do not require a Cloudflare account. Proxy calls require internet access.

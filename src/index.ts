@@ -2,6 +2,7 @@ import { createApp } from './app';
 import { requireHumanAdmin } from './auth/human';
 import type { Bindings } from './types';
 import { jobForCron, runCollectionJob } from './bitcoin-signals/collector';
+import { runTlsDailyMaintenance } from './tls/alerts';
 
 // Production administration is a normal human session with is_admin; there is no
 // development bypass and no Cloudflare Access dependency in this entrypoint.
@@ -28,5 +29,20 @@ export default {
       .catch(() => {
         console.error(JSON.stringify({ event: 'bitcoin_signals_collection_failed', job }));
       }));
+    if (job === 'daily') {
+      ctx.waitUntil(runTlsDailyMaintenance(env)
+        .then(result => {
+          console.log(JSON.stringify({
+            event: 'tls_observatory_daily',
+            pruned: result.pruned_observations,
+            alerts_opened: result.alerts.alerts_opened,
+            alerts_resolved: result.alerts.alerts_resolved,
+            weekly_digest_sent: result.weekly_digest_sent,
+          }));
+        })
+        .catch(() => {
+          console.error(JSON.stringify({ event: 'tls_observatory_daily_failed' }));
+        }));
+    }
   },
 } satisfies ExportedHandler<Bindings>;

@@ -35,6 +35,12 @@ export interface Bindings {
   // entry. It is read only by the CoinGecko collector and sent only as the
   // `x-cg-demo-api-key` request header.
   COINGECKO_DEMO_API_KEY?: string;
+  // Optional Worker Secrets for the TLS & Cryptographic Readiness Observatory.
+  // TLS_PROBE_INGEST_TOKEN authenticates external TLS probe runners on /api/tls/*.
+  // TLS_GITHUB_DISPATCH_TOKEN + TLS_GITHUB_REPO optionally enable workflow_dispatch rescans.
+  TLS_PROBE_INGEST_TOKEN?: string;
+  TLS_GITHUB_DISPATCH_TOKEN?: string;
+  TLS_GITHUB_REPO?: string;
   EMAIL?: EmailBinding;
   RL_LOGIN?: RateLimitBinding;
   RL_RECOVERY?: RateLimitBinding;

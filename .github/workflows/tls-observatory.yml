@@ -1,0 +1,107 @@
+name: tls cryptographic readiness scan
+
+# Scheduled, read-only TLS & cryptographic readiness probe for the public
+# CF Lab portfolio. Nothing here modifies DNS, certificates, Cloudflare settings,
+# or production deployments.
+#
+# Stays inert on schedule until the repository variable CFLAB_TLS_SCAN_ENABLED
+# is set to "true" and the secret TLS_PROBE_INGEST_TOKEN is configured.
+# Manual runs via workflow_dispatch also support targeting a single hostname.
+
+on:
+  schedule:
+    # Daily at 05:23 UTC (prior to the primary Worker's 06:41 UTC daily digest/alert pass).
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      hostname:
+        description: 'Optional single hostname to rescan (leave empty for full portfolio)'
+        required: false
+        default: ''
+      submit:
+        description: 'Submit normalized results to CF Lab API'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tls-observatory-scan
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: TLS portfolio probe
+    if: github.event_name == 'workflow_dispatch' || vars.CFLAB_TLS_SCAN_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          # Pinned Node 24 LTS release bundling OpenSSL 3.5.9 (RFC 10024 ML-KEM).
+          node-version: '24.23.0'
+
+      - name: Verify pinned probe runtime and OpenSSL capabilities
+        run: |
+          node -e "
+            console.log('Node:', process.version);
+            console.log('OpenSSL:', process.versions.openssl);
+          "
+
+      - name: Run SNI-aware TLS inspection probe
+        env:
+          CFLAB_API_URL: ${{ vars.CFLAB_API_URL || 'https://cflab.aismallbizguru.com' }}
+          TLS_PROBE_INGEST_TOKEN: ${{ secrets.TLS_PROBE_INGEST_TOKEN }}
+          TLS_PROBE_LOCATION: github-actions-ubuntu-24.04
+          TARGET_HOST: ${{ github.event.inputs.hostname || '' }}
+          SHOULD_SUBMIT: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.submit == 'false' && 'false' || 'true') || 'true' }}
+          RUN_TRIGGER: ${{ github.event_name == 'schedule' && 'scheduled' || 'manual' }}
+        run: |
+          set -euo pipefail
+          mkdir -p tls-reports
+          args=(--location "$TLS_PROBE_LOCATION" --trigger "$RUN_TRIGGER" --out tls-reports/tls-probe-run.json)
+          if [ -n "$TARGET_HOST" ]; then
+            args+=(--host "$TARGET_HOST")
+          else
+            args+=(--api-url "$CFLAB_API_URL")
+          fi
+          if [ "$SHOULD_SUBMIT" = "true" ] && [ -n "${TLS_PROBE_INGEST_TOKEN:-}" ]; then
+            args+=(--api-url "$CFLAB_API_URL" --submit)
+          else
+            echo "Skipping API submission (submit=$SHOULD_SUBMIT or TLS_PROBE_INGEST_TOKEN unset)."
+          fi
+          node scripts/tls/probe.mjs "${args[@]}"
+
+      - name: Summarize TLS probe run
+        if: always()
+        run: |
+          {
+            echo '## CF Lab TLS & Cryptographic Readiness Probe'
+            echo
+            if [ -f tls-reports/tls-probe-run.json ]; then
+              node -e "
+                const r = JSON.parse(require('node:fs').readFileSync('tls-reports/tls-probe-run.json', 'utf8'));
+                const ok = r.observations.filter(o => o.dns_ok && o.tls_ok).length;
+                const pq = r.observations.filter(o => /MLKEM/i.test(o.key_exchange_group || '')).length;
+                console.log('- Run ID: \`' + r.run_id + '\`');
+                console.log('- Probe: v' + r.probe_version + ' (' + r.node_version + ', OpenSSL ' + r.openssl_version + ', ' + r.probe_location + ')');
+                console.log('- Reachable: ' + ok + ' / ' + r.observations.length);
+                console.log('- Hybrid ML-KEM negotiated: ' + pq + ' / ' + r.observations.length);
+                console.log('- MTC handshake support in probe: ' + Boolean(r.capabilities && r.capabilities.supports_mtc_handshake));
+              "
+            else
+              echo '- Probe report was not generated.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload TLS probe report artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tls-probe-report
+          path: tls-reports/tls-probe-run.json
+          retention-days: 30
+          if-no-files-found: ignore

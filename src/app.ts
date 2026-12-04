@@ -15,6 +15,8 @@ import { signals } from './bitcoin-signals/api';
 import { signalsPage } from './bitcoin-signals/dashboard';
 import { consoleRoutes } from './routes/console';
 import { consolePage } from './console/page';
+import { tlsAdminRoutes, tlsProbeRoutes } from './tls/api';
+import { tlsReadinessPage } from './tls/dashboard';
 import { deploymentIdentity } from './shared/revision';
 
 const methods = ['GET', 'POST', 'PATCH', 'DELETE'];
@@ -62,6 +64,12 @@ export function createApp(adminAuth: MiddlewareHandler<ContextEnv>) {
   // Operations console API. It is registered inside the same authenticated
   // /api/admin prefix, so requireHumanAdmin applies before any handler runs.
   app.route('/api/admin/console', consoleRoutes);
+  // TLS & Cryptographic Readiness Observatory: administrator surfaces sit under
+  // /api/admin/tls (human admin session); external probe runners use /api/tls
+  // with a scoped Worker Secret token (fails closed when unset).
+  app.route('/api/admin/tls', tlsAdminRoutes);
+  app.route('/api/tls', tlsProbeRoutes);
+  app.get('/tls-readiness', () => html(tlsReadinessPage()));
   // Bitcoin Signals: identity and permissions are checked against the primary
   // database inside the route; all project data comes from the BTC_SIGNALS
   // binding. The page itself is an empty shell with no data.

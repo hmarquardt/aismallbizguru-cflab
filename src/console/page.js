@@ -107,6 +107,7 @@ const CONSOLE_BODY = `
     <a class="brand" href="/">CFLab operations</a>
     <nav class="nav" aria-label="Account">
       <span class="muted" id="who">Checking session…</span>
+      <a href="/tls-readiness">TLS &amp; Cryptographic Readiness</a>
       <a href="/bitcoin-signals">Bitcoin Signals</a>
       <a href="/admin/users">Users</a>
       <a href="/account">Account</a>

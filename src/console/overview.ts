@@ -262,6 +262,7 @@ export async function systemView(env: Bindings, now = new Date()): Promise<Conso
       { name: 'DEPLOY_REVISION', type: 'Variable', configured: secretPresent(env.DEPLOY_REVISION), purpose: 'Release identity' },
       { name: 'PROXY_SECRETS', type: 'Secret', configured: secretPresent(env.PROXY_SECRETS), purpose: 'Optional proxy header secrets' },
       { name: 'COINGECKO_DEMO_API_KEY', type: 'Secret', configured: secretPresent(env.COINGECKO_DEMO_API_KEY), purpose: 'CoinGecko treasury authentication' },
+      { name: 'TLS_PROBE_INGEST_TOKEN', type: 'Secret', configured: secretPresent(env.TLS_PROBE_INGEST_TOKEN), purpose: 'Scoped TLS Observatory probe ingestion' },
     ],
     databases,
     backup,

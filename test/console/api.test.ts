@@ -298,7 +298,13 @@ describe('job observability', () => {
       jobs: { id: string; schedule: string; next_run_at: string | null; last_attempt: unknown; last_success_at: string | null;
         history: string; stale: boolean; warnings: string[] }[];
     }>();
-    expect(body.jobs).toHaveLength(5);
+    expect(body.jobs).toHaveLength(7);
+    const tlsJob = body.jobs.find(job => job.id === 'tls-observatory-scan')!;
+    expect(tlsJob.history).toBe('external');
+    expect(tlsJob.schedule).toBe('23 5 * * *');
+    const intelJob = body.jobs.find(job => job.id === 'tls-intel-monitor')!;
+    expect(intelJob.history).toBe('external');
+    expect(intelJob.schedule).toBe('11 6 * * *');
     const hourly = body.jobs.find(job => job.id === 'signals-hourly')!;
     expect(hourly.history).toBe('recorded');
     expect(hourly.last_attempt).toBeNull();

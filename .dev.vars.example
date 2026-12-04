@@ -15,3 +15,6 @@ COINGECKO_DEMO_API_KEY=
 # service-account JSON on one line. Leave it empty to exercise the
 # `configured: false` / not_configured paths; no Google request is attempted.
 GSC_SERVICE_ACCOUNT_JSON=
+# Optional locally: TLS & Cryptographic Readiness Observatory scoped probe token.
+# Generate with: openssl rand -hex 32. Leave empty to exercise fail-closed (503).
+TLS_PROBE_INGEST_TOKEN=

@@ -1,0 +1,83 @@
+name: tls provider intelligence monitor
+
+# Lightweight scheduled monitor for authoritative browser policy, CA, hosting
+# provider, and IETF announcements.
+#
+# Cadence:
+#   * Runs weekly on Mondays normally.
+#   * Automatically switches to DAILY execution during the final 30 days
+#     preceding any confirmed enforcement deadline (e.g., Feb 13 - Mar 15, 2027).
+#   * Always runnable on demand via workflow_dispatch.
+#
+# Submissions enter CF Lab as `review_status: "pending_review"` and NEVER
+# mutate executable compliance policies (`tls_policies`).
+
+on:
+  schedule:
+    - cron: '11 6 * * *'
+  workflow_dispatch:
+    inputs:
+      submit:
+        description: 'Submit deduplicated announcements to CF Lab review queue'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tls-intel-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    name: Provider intelligence monitor
+    if: github.event_name == 'workflow_dispatch' || vars.CFLAB_TLS_SCAN_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.23.0'
+
+      - name: Evaluate cadence (weekly normally, daily within 30d of deadline)
+        id: cadence
+        run: |
+          node -e "
+            const event = process.env.GITHUB_EVENT_NAME;
+            const now = new Date();
+            const deadlines = ['2027-03-15', '2029-03-15'];
+            const days = deadlines.map(d => Math.ceil((Date.parse(d + 'T00:00:00Z') - now.getTime()) / 86400000)).filter(n => n >= 0);
+            const nearest = days.length ? Math.min(...days) : 999;
+            const inWindow = nearest <= 30;
+            const isMonday = now.getUTCDay() === 1;
+            const shouldRun = event === 'workflow_dispatch' || inWindow || isMonday;
+            console.log('nearest_deadline_days=' + nearest + ' daily_window=' + inWindow + ' should_run=' + shouldRun);
+            require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'should_run=' + shouldRun + '\ndaily_window=' + inWindow + '\n');
+          "
+
+      - name: Collect authoritative provider announcements
+        if: steps.cadence.outputs.should_run == 'true'
+        env:
+          CFLAB_API_URL: ${{ vars.CFLAB_API_URL || 'https://cflab.aismallbizguru.com' }}
+          TLS_PROBE_INGEST_TOKEN: ${{ secrets.TLS_PROBE_INGEST_TOKEN }}
+          SHOULD_SUBMIT: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.submit == 'false' && 'false' || 'true') || 'true' }}
+        run: |
+          set -euo pipefail
+          mkdir -p tls-reports
+          args=(--out tls-reports/tls-intel.json)
+          if [ "$SHOULD_SUBMIT" = "true" ] && [ -n "${TLS_PROBE_INGEST_TOKEN:-}" ]; then
+            args+=(--api-url "$CFLAB_API_URL" --submit)
+          fi
+          node scripts/tls/intel-collect.mjs "${args[@]}"
+
+      - name: Upload intelligence report artifact
+        if: steps.cadence.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: tls-intel-report
+          path: tls-reports/tls-intel.json
+          retention-days: 30
+          if-no-files-found: ignore

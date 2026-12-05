@@ -282,10 +282,24 @@ applied, the endpoint reads `lifecycle_state = 'retired'`, `monitoring_eligible 
 Its historical `ENOTFOUND` observations and the `probe-failure-streak` alert remain readable; the
 alert is closed as an administrative retirement, never as a TLS recovery.
 
-> **Status at the 2026-12-05 release (`eed4333`):** the lifecycle UI and API are live, and the
-> endpoint still reads `lifecycle_state = 'active'`, `monitoring_eligible = 1`,
-> `eligibility_reason = 'potentially_retired_asset'` until an operator confirms retirement in the
-> endpoint drawer (or issues the equivalent `PATCH`). Nothing is retired implicitly by this release.
+> **Verified state — 2026-12-05T16:57Z, production release `09bd721`: retirement is NOT applied.**
+> The lifecycle UI and API are deployed and correctly gated (`PATCH …/endpoints/karengpt.site%3A443`
+> without a session answers `401 {"code":"unauthorized","message":"Invalid or expired session"}`),
+> but the endpoint still reads `lifecycle_state = 'active'`, `monitoring_eligible = 1`,
+> `eligibility_reason = 'potentially_retired_asset'`, `lifecycle_changed_at = NULL`,
+> `tls_endpoint_lifecycle_events` is empty, both alerts remain `open`
+> (`policy-noncompliant`, `probe-failure-streak`), the portfolio denominator is **47**, and
+> `tls_notifications` still holds exactly the original `2026-12-05T05:27:03.412Z` alert email.
+> Nothing is retired implicitly; the confirmation must still be performed by an authenticated
+> administrator (drawer or `PATCH`). If the drawer reports *"Invalid or expired session"*, the
+> session lapsed mid-action — sign in again at `/admin/login?next=%2Ftls-readiness` and repeat.
+>
+> Expected postconditions once applied (all asserted by `test/tls/lifecycle.test.ts`): **46**
+> monitored endpoints, `probe-failure-streak` `resolved` with
+> `resolution_kind = 'administrative_retirement'` plus an explanatory `resolution_note`, **no new**
+> `tls_notifications` row (no misleading recovery), both `ENOTFOUND` observations retained, one
+> `retire` audit event carrying the operator reason and email, and the host absent from
+> `GET /api/tls/targets`.
 
 Confirm the current state with read-only SQL:
 

@@ -273,13 +273,33 @@ Each transition, in one request:
 
 ### Recorded decision: `karengpt.site`
 
-`karengpt.site:443` (GitHub Pages project `hmarquardt/karengpt`) was intentionally allowed to
-expire on **2026-12-05** and is permanently retired: `lifecycle_state = 'retired'`,
-`monitoring_eligible = 0`, `eligibility_reason = 'confirmed_retired'`, with the operator reason and
-the retirement decision preserved in `tls_endpoint_lifecycle_events` and in the endpoint notes.
-Its two historical `ENOTFOUND` observations and the `probe-failure-streak` alert remain available
-as history; the alert is closed as an administrative retirement. The GitHub Pages `CNAME` is left
-untouched pending separate operator approval (see [the dangling-domain note](#dangling-github-pages-custom-domain-karengpt)).
+The operator confirmed on **2026-12-05** that `karengpt.site` was intentionally allowed to expire.
+Retirement is applied only through the lifecycle API (`PATCH …/endpoints/:id` with
+`monitoring_status: "retired"`) so the decision is verifiable rather than asserted in prose. Once
+applied, the endpoint reads `lifecycle_state = 'retired'`, `monitoring_eligible = 0`,
+`eligibility_reason = 'confirmed_retired'`, with the operator reason stored in
+`tls_endpoint_lifecycle_events` and appended to the endpoint notes (existing notes preserved).
+Its historical `ENOTFOUND` observations and the `probe-failure-streak` alert remain readable; the
+alert is closed as an administrative retirement, never as a TLS recovery.
+
+> **Status at the 2026-12-05 release (`eed4333`):** the lifecycle UI and API are live, and the
+> endpoint still reads `lifecycle_state = 'active'`, `monitoring_eligible = 1`,
+> `eligibility_reason = 'potentially_retired_asset'` until an operator confirms retirement in the
+> endpoint drawer (or issues the equivalent `PATCH`). Nothing is retired implicitly by this release.
+
+Confirm the current state with read-only SQL:
+
+```bash
+npx wrangler d1 execute cflab --remote --config wrangler.jsonc --command \
+  "SELECT id, lifecycle_state, monitoring_eligible, eligibility_reason, lifecycle_changed_at, lifecycle_changed_by
+     FROM tls_endpoints WHERE id = 'karengpt.site:443';"
+npx wrangler d1 execute cflab --remote --config wrangler.jsonc --command \
+  "SELECT action, previous_lifecycle_state, new_lifecycle_state, reason, alerts_resolved, actor_email, created_at
+     FROM tls_endpoint_lifecycle_events ORDER BY created_at DESC LIMIT 5;"
+```
+
+The GitHub Pages `CNAME` is left untouched pending separate operator approval (see
+[the dangling-domain note](#dangling-github-pages-custom-domain-karengpt)).
 
 ### Dangling GitHub Pages custom domain (`karengpt`)
 

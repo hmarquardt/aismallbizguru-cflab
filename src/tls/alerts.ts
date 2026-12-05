@@ -19,7 +19,8 @@ import {
   isInsideDeadlineReviewWindow,
 } from './policy';
 import { loadActivePolicy, loadThresholds, pruneDetailedObservations } from './storage';
-import type { ComplianceThresholds, NotificationSettings, OperationalMilestone, ScanScheduleConfig } from './types';
+import { administrativeResolutionKind, isActivelyMonitored, lifecycleStateOf } from './lifecycle';
+import type { AlertResolutionKind, ComplianceThresholds, EndpointLifecycleState, NotificationSettings, OperationalMilestone, ScanScheduleConfig } from './types';
 
 export type TlsAlertRuleId =
   | 'invalid-certificate'
@@ -289,8 +290,23 @@ export async function evaluateTlsAlerts(
   const notifications = await loadNotificationSettings(db);
 
   const endpoints = await db.prepare(
-    'SELECT id, hostname, port, eligibility_reason FROM tls_endpoints WHERE active = 1 AND monitoring_eligible = 1 ORDER BY hostname',
-  ).all<{ id: string; hostname: string; port: number; eligibility_reason: string | null }>();
+    'SELECT id, hostname, port, eligibility_reason, monitoring_eligible, active, lifecycle_state FROM tls_endpoints ORDER BY hostname',
+  ).all<{
+    id: string; hostname: string; port: number; eligibility_reason: string | null;
+    monitoring_eligible: number; active: number; lifecycle_state: string | null;
+  }>();
+
+  // Retired and paused endpoints are excluded from alert evaluation entirely.
+  // They also cannot be reported as "recovered": leaving the monitored set is a
+  // lifecycle decision, not evidence that TLS became healthy.
+  const monitoredEndpoints = endpoints.results.filter(ep => isActivelyMonitored(ep));
+  const monitoredIds = new Set(monitoredEndpoints.map(ep => ep.id));
+  const excludedHostnames = new Set(
+    endpoints.results.filter(ep => !isActivelyMonitored(ep)).map(ep => ep.hostname),
+  );
+  const lifecycleById = new Map<string, EndpointLifecycleState>(
+    endpoints.results.map(ep => [ep.id, lifecycleStateOf(ep)]),
+  );
 
   const ackRows = await db.prepare(
     'SELECT endpoint_id, rule_id FROM tls_acknowledgments WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)',
@@ -303,7 +319,7 @@ export async function evaluateTlsAlerts(
   // Correlate provider-wide future-policy / CA exposures by issuing CA dependency.
   const policyGroups = new Map<string, { ca: string; hostnames: string[]; endpointIds: string[] }>();
 
-  for (const ep of endpoints.results) {
+  for (const ep of monitoredEndpoints) {
     const recent = await db.prepare(
       `SELECT id, endpoint_id, observed_at, dns_ok, tls_ok, issuing_ca, validated_chain_fp,
               leaf_not_after, days_until_expiry, validity_status, policy_status,
@@ -495,6 +511,11 @@ export async function evaluateTlsAlerts(
       const added = alert.affectedEndpoints.filter(h => !prevSet.has(h));
       const removed = prevHosts.filter(h => !nextSet.has(h));
       const escalated = severityRank(alert.severity) > severityRank(existing.severity);
+      // Endpoints that left the monitored set are an administrative consequence of
+      // retirement/pause, never a partial TLS recovery.
+      const removedReal = removed.filter(h => !excludedHostnames.has(h));
+      const addedReal = added.filter(h => !excludedHostnames.has(h));
+      const administrativeOnly = removedReal.length === 0 && addedReal.length === 0;
 
       await db.prepare(
         'UPDATE tls_alerts SET last_seen_at = ?, severity = ?, title = ?, detail = ?, affected_count = ?, affected_endpoints_json = ? WHERE id = ?',
@@ -503,16 +524,17 @@ export async function evaluateTlsAlerts(
       // Correlated incident material change notifications: partial recovery, new exposure, or deadline escalation
       if (added.length > 0 || removed.length > 0 || escalated) {
         updated += 1;
-        if (notifications.enabled && notifications.immediate_alerts) {
+        if (!administrativeOnly && notifications.enabled && notifications.immediate_alerts) {
           const changeNotes: string[] = [];
-          if (removed.length > 0) changeNotes.push(`Partial recovery (${removed.length} endpoint(s) cleared: ${removed.slice(0, 8).join(', ')}).`);
-          if (added.length > 0) changeNotes.push(`New exposure (${added.length} endpoint(s) added: ${added.slice(0, 8).join(', ')}).`);
+          if (removedReal.length > 0) changeNotes.push(`Partial recovery (${removedReal.length} endpoint(s) cleared: ${removedReal.slice(0, 8).join(', ')}).`);
+          if (addedReal.length > 0) changeNotes.push(`New exposure (${addedReal.length} endpoint(s) added: ${addedReal.slice(0, 8).join(', ')}).`);
           if (escalated) changeNotes.push(`Severity escalated from ${existing.severity} to ${alert.severity} due to approaching enforcement milestone.`);
-          const subjectTag = removed.length > 0 && added.length === 0 && !escalated ? 'PARTIAL RECOVERY' : escalated ? 'ESCALATED' : 'UPDATED';
+          const isPartialRecovery = removedReal.length > 0 && addedReal.length === 0 && !escalated;
+          const subjectTag = isPartialRecovery ? 'PARTIAL RECOVERY' : escalated ? 'ESCALATED' : 'UPDATED';
           const emailStatus = await sendDeduplicatedEmail(env, {
-            kind: removed.length > 0 && added.length === 0 && !escalated ? 'recovery' : 'alert',
+            kind: isPartialRecovery ? 'recovery' : 'alert',
             alertId: existing.id,
-            dedupeKey: `update:${existing.id}:${affectedCount}:${added.length}:${removed.length}:${alert.severity}:${nowIso.slice(0, 10)}`,
+            dedupeKey: `update:${existing.id}:${affectedCount}:${addedReal.length}:${removedReal.length}:${alert.severity}:${nowIso.slice(0, 10)}`,
             recipient: notifications.email_to,
             subject: `[CF Lab TLS] ${subjectTag}: ${alert.title}`,
             text: `${changeNotes.join(' ')}\n\nCurrent state: ${alert.detail}\n\nDashboard: ${link}`,
@@ -572,11 +594,33 @@ export async function evaluateTlsAlerts(
     if (existing.rule_id === 'pq-kex-regression' && epLatest && epLatest.pq_kex_status !== 'verified_hybrid_pq') {
       continue;
     }
+
+    // A condition can vanish because TLS genuinely recovered — or because the
+    // endpoint left the monitored set (retired/paused. Only the former may be
+    // reported as a recovery; the latter is closed administratively and silently.
+    const affectedHosts = parseJsonArray(existing.affected_endpoints_json);
+    const endpointExcluded = existing.endpoint_id !== null && !monitoredIds.has(existing.endpoint_id);
+    const correlatedFullyExcluded = existing.endpoint_id === null
+      && affectedHosts.length > 0
+      && affectedHosts.every(h => excludedHostnames.has(h));
+    const administrative = endpointExcluded || correlatedFullyExcluded;
+    let resolutionKind: AlertResolutionKind = 'recovered';
+    let resolutionNote = 'Condition cleared while the endpoint remained monitored.';
+    if (administrative) {
+      const state: EndpointLifecycleState = existing.endpoint_id
+        ? (lifecycleById.get(existing.endpoint_id) ?? 'paused')
+        : 'paused';
+      resolutionKind = existing.endpoint_id ? administrativeResolutionKind(state) : 'monitoring_disabled';
+      resolutionNote = existing.endpoint_id
+        ? `Monitoring stopped by operator action (${state}); resolved administratively, not a TLS recovery.`
+        : 'All affected endpoints were excluded from monitoring by operator action; resolved administratively, not a TLS recovery.';
+    }
+
     await db.prepare(
-      "UPDATE tls_alerts SET status = 'resolved', resolved_at = ? WHERE id = ?",
-    ).bind(nowIso, existing.id).run();
+      "UPDATE tls_alerts SET status = 'resolved', resolved_at = ?, resolution_kind = ?, resolution_note = ? WHERE id = ?",
+    ).bind(nowIso, resolutionKind, resolutionNote, existing.id).run();
     resolved += 1;
-    if (notifications.enabled && notifications.recovery_alerts) {
+    if (!administrative && notifications.enabled && notifications.recovery_alerts) {
       const emailStatus = await sendDeduplicatedEmail(env, {
         kind: 'recovery',
         alertId: existing.id,
@@ -616,6 +660,7 @@ export interface WeeklyReportData {
     mtc_verified: number;
     mtc_probe_insufficient: number;
   };
+  excluded: { retired: number; paused: number };
   changes_last_7d: string[];
   new_compliance_issues: string[];
   expiring_warnings: string[];
@@ -642,6 +687,18 @@ export async function buildWeeklyReport(env: Bindings, now = new Date()): Promis
   const endpoints = await db.prepare(
     'SELECT id, hostname, provider, eligibility_reason FROM tls_endpoints WHERE active = 1 AND monitoring_eligible = 1 ORDER BY hostname',
   ).all<{ id: string; hostname: string; provider: string; eligibility_reason: string | null }>();
+
+  // Retired/paused endpoints are excluded from the monitored denominator and
+  // reported separately so the operational report never miscounts coverage.
+  const lifecycleRows = await db.prepare(
+    'SELECT lifecycle_state, COUNT(*) AS n FROM tls_endpoints WHERE active = 1 GROUP BY lifecycle_state',
+  ).all<{ lifecycle_state: string | null; n: number }>();
+  const excludedCounts = { retired: 0, paused: 0 };
+  for (const row of lifecycleRows.results) {
+    const count = Number(row.n ?? 0);
+    if (row.lifecycle_state === 'retired') excludedCounts.retired += count;
+    else if (row.lifecycle_state === 'paused') excludedCounts.paused += count;
+  }
 
   const latestRows = await db.prepare(
     `SELECT o.endpoint_id, o.observed_at, o.issuing_ca, o.leaf_not_after, o.days_until_expiry,
@@ -714,15 +771,20 @@ export async function buildWeeklyReport(env: Bindings, now = new Date()): Promis
   }
 
   const recentAlerts = await db.prepare(
-    'SELECT rule_id, severity, status, title, affected_count, first_detected_at, resolved_at FROM tls_alerts WHERE first_detected_at >= ? OR resolved_at >= ? ORDER BY last_seen_at DESC LIMIT 20',
+    'SELECT rule_id, severity, status, title, affected_count, first_detected_at, resolved_at, resolution_kind FROM tls_alerts WHERE first_detected_at >= ? OR resolved_at >= ? ORDER BY last_seen_at DESC LIMIT 20',
   ).bind(weekAgoIso, weekAgoIso).all<{
-    rule_id: string; severity: string; status: string; title: string; affected_count: number; first_detected_at: string; resolved_at: string | null;
+    rule_id: string; severity: string; status: string; title: string; affected_count: number;
+    first_detected_at: string; resolved_at: string | null; resolution_kind: string | null;
   }>();
-  const changes7d = recentAlerts.results.map(a =>
-    a.status === 'resolved'
-      ? `[RESOLVED] ${a.title} (${a.resolved_at?.slice(0, 10)})`
-      : `[${a.severity.toUpperCase()}] ${a.title} (${a.first_detected_at.slice(0, 10)})`,
-  );
+  const changes7d = recentAlerts.results.map(a => {
+    if (a.status !== 'resolved') return `[${a.severity.toUpperCase()}] ${a.title} (${a.first_detected_at.slice(0, 10)})`;
+    const label = a.resolution_kind === 'administrative_retirement'
+      ? 'administrative retirement'
+      : a.resolution_kind === 'monitoring_paused' || a.resolution_kind === 'monitoring_disabled'
+        ? 'monitoring excluded'
+        : 'recovered';
+    return `[RESOLVED · ${label}] ${a.title} (${a.resolved_at?.slice(0, 10)})`;
+  });
   const newComplianceIssues = recentAlerts.results
     .filter(a => a.status !== 'resolved' && (a.rule_id === 'policy-noncompliant' || a.rule_id === 'compliance-regression' || a.rule_id === 'invalid-certificate'))
     .map(a => a.title);
@@ -766,6 +828,7 @@ export async function buildWeeklyReport(env: Bindings, now = new Date()): Promis
     '',
     '1. Overall Portfolio Health',
     `   Monitored endpoints: ${p.total_eligible}`,
+    `   Excluded from monitoring: ${excludedCounts.retired} retired, ${excludedCounts.paused} paused (history retained, never counted as healthy or recovered)`,
     `   Current TLS validity: ${p.valid} valid, ${p.expiring_soon} expiring soon, ${p.invalid} invalid, ${p.unreachable} unreachable, ${p.unverified} unverified`,
     `   Future browser policy compliance: ${p.compliant}/${p.total_eligible} compliant, ${p.at_risk} at risk, ${p.noncompliant} future-policy exposure/noncompliant, ${p.insufficient_evidence} insufficient evidence`,
     '',
@@ -804,6 +867,7 @@ export async function buildWeeklyReport(env: Bindings, now = new Date()): Promis
 <h3>Overall portfolio health</h3>
 <ul>
 <li>Monitored endpoints: <strong>${p.total_eligible}</strong></li>
+<li>Excluded from monitoring: ${excludedCounts.retired} retired, ${excludedCounts.paused} paused</li>
 <li>Current TLS validity: ${p.valid} valid, ${p.expiring_soon} expiring soon, ${p.invalid} invalid, ${p.unreachable} unreachable, ${p.unverified} unverified</li>
 <li>Future browser policy compliance: ${p.compliant}/${p.total_eligible} compliant, ${p.at_risk} at risk, ${p.noncompliant} exposed/noncompliant, ${p.insufficient_evidence} insufficient evidence</li>
 <li>Post-quantum KEX: ${p.pq_kex_verified}/${p.total_eligible} verified (${p.pq_kex_unknown} unknown)</li>
@@ -827,6 +891,7 @@ ${requiresAction
     generated_at: nowIso,
     policy_version: policy.version,
     portfolio: p,
+    excluded: excludedCounts,
     changes_last_7d: changes7d,
     new_compliance_issues: newComplianceIssues,
     expiring_warnings: expiringWarnings,

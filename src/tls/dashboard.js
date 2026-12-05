@@ -118,6 +118,8 @@ code{background:var(--surface-subtle);border:1px solid var(--border);border-radi
 .btn-ghost:hover:not(:disabled){background:var(--surface-hover);color:var(--text)}
 .btn-warn{background:var(--warning-soft);border-color:var(--warning-border);color:var(--warning)}
 .btn-warn:hover:not(:disabled){background:#fef0c7}
+.btn-danger{background:var(--danger-soft);border-color:var(--danger-border);color:var(--danger)}
+.btn-danger:hover:not(:disabled){background:#fee4e2}
 .btn-xs{padding:4px 8px;font-size:12px}
 .btn-small{padding:5px 10px;font-size:12.5px}
 .btn-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -139,6 +141,19 @@ code{background:var(--surface-subtle);border:1px solid var(--border);border-radi
 .tag-mini{display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;line-height:1.4;border:1px solid var(--border);background:var(--surface-subtle);color:var(--muted);white-space:nowrap;vertical-align:middle}
 .tag-mini.warn{background:var(--warning-soft);border-color:var(--warning-border);color:var(--warning)}
 .tag-mini.info{background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent-hover)}
+.tag-mini.retired{background:#f2f4f7;border-color:#d0d5dd;color:#475467}
+/* Endpoint lifecycle (retire / pause / reactivate) controls */
+.lc-card{border:1px solid var(--border);border-radius:var(--radius-sm);padding:12px 14px;background:var(--surface-subtle);margin-bottom:10px}
+.lc-card.lc-retired{border-color:#d0d5dd;background:#f9fafb}
+.lc-card.lc-paused{border-color:var(--warning-border);background:var(--warning-soft)}
+.lc-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+.lc-meta{font-size:12px;color:var(--text-secondary);line-height:1.5}
+.lc-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.lc-confirm{border:1px solid var(--warning-border);border-radius:var(--radius-sm);padding:12px 14px;background:var(--warning-soft);margin-top:10px}
+.lc-confirm h4{margin:0 0 6px;font-size:13px}
+.lc-confirm .field{margin-bottom:8px}
+.lc-audit{margin:0;padding-left:18px}
+.lc-audit li{font-size:12px;color:var(--text-secondary);margin-bottom:4px;line-height:1.5}
 
 /* Messages & Callouts */
 .msg{font-size:13px;margin:0 0 12px}.msg:empty{display:none}
@@ -443,6 +458,8 @@ const TLS_BODY = `
             <button type="button" class="qpill" data-qf="compliant" aria-pressed="false">Compliant <span class="qpill-n" id="qf-n-compliant"></span></button>
             <button type="button" class="qpill" data-qf="unreachable" aria-pressed="false">Unreachable <span class="qpill-n" id="qf-n-unreachable"></span></button>
             <button type="button" class="qpill" data-qf="stale" aria-pressed="false">Stale <span class="qpill-n" id="qf-n-stale"></span></button>
+            <button type="button" class="qpill" data-qf="paused" aria-pressed="false">Paused <span class="qpill-n" id="qf-n-paused"></span></button>
+            <button type="button" class="qpill" data-qf="retired" aria-pressed="false">Retired <span class="qpill-n" id="qf-n-retired"></span></button>
           </div>
           <div class="btn-row">
             <div class="view-seg" role="group" aria-label="Table column density">
@@ -798,7 +815,17 @@ export const TLS_SCRIPT = `
     if(v==='expiring_soon')return statusDot('warn','Expiring','Certificate expiring within warning threshold');
     if(v==='invalid')return statusDot('bad','Invalid','Certificate chain or hostname validation failed');
     if(v==='unreachable')return statusDot('bad','Unreachable','TLS handshake or DNS lookup failed');
+    if(v==='not_monitored')return statusDot('muted','Not monitored','Excluded from monitoring by an operator (paused or retired). Historical observations are retained but are not an actionable health signal');
     return statusDot('muted','Unverified','No current verification available');
+  }
+
+  // Acknowledgment / paused / retired are three distinct operational states and
+  // must never be presented as interchangeable.
+  function fmtLifecycleTag(e){
+    var st=e&&(e.lifecycle_state||e.monitoring_status)||'active';
+    if(st==='retired')return ' <span class="tag-mini retired" title="Retirement confirmed: excluded from scheduled probes, alerting, and compliance denominators">Retired</span>';
+    if(st==='paused')return ' <span class="tag-mini warn" title="Monitoring paused: excluded from scheduled probes, alerting, and compliance denominators until reactivated">Paused</span>';
+    return '';
   }
 
   function fmtPolicy(ep){
@@ -870,6 +897,17 @@ export const TLS_SCRIPT = `
   }
 
   // --- TAB 1: EXECUTIVE SUMMARY ---
+  function exclusionNote(s){
+    var t=s.totals||{};
+    var retired=Number(t.retired_endpoints||0);
+    var paused=Number(t.paused_endpoints||0);
+    var other=Math.max(0,Number(t.excluded_ineligible||0)-retired-paused);
+    if(!(retired||paused||other))return '';
+    return '<p class="hint" style="margin:10px 0 0" id="exclusion-note">Monitoring exclusions: <strong>'+retired+'</strong> retired · <strong>'+paused+'</strong> paused'
+      +(other?' · <strong>'+other+'</strong> other':'')
+      +' — excluded from every denominator above. Historical observations and audit records are retained.</p>';
+  }
+
   function renderSummary(s){
     state.summary=s;
     document.getElementById('policy-badge').textContent='Policy '+s.policy_version+' · verified '+String(s.policy_verified_at||'').slice(0,10);
@@ -958,7 +996,7 @@ export const TLS_SCRIPT = `
       +'<div class="obs-card-val">'+c.mtc.verified+' / '+c.denominator+' ('+fmtPct(c.mtc.verified_pct)+')</div></div>'
       +'</div>';
 
-    document.getElementById('summary-cards').innerHTML=kpiHtml+obsHtml;
+    document.getElementById('summary-cards').innerHTML=kpiHtml+obsHtml+exclusionNote(s);
 
     var fq=s.five_questions||{};
     var qs=[
@@ -1073,15 +1111,16 @@ export const TLS_SCRIPT = `
 
   function updateQuickCounts(list){
     var all=list.length;
-    var exposed=0,compliant=0,unreachable=0,stale=0;
+    var exposed=0,compliant=0,unreachable=0,stale=0,paused=0,retired=0;
     for(var i=0;i<list.length;i++){
       var e=list[i];
+      if(e.monitored===false){ if(e.lifecycle_state==='retired'||e.retired)retired++; else paused++; continue; }
       if(e.future_policy_exposure||e.policy_status==='noncompliant')exposed++;
       if(e.policy_status==='compliant')compliant++;
       if(e.validity_status==='unreachable'||e.validity_status==='invalid')unreachable++;
       if(e.stale)stale++;
     }
-    var map={all:all,exposed:exposed,compliant:compliant,unreachable:unreachable,stale:stale};
+    var map={all:all,exposed:exposed,compliant:compliant,unreachable:unreachable,stale:stale,paused:paused,retired:retired};
     Object.keys(map).forEach(function(k){
       var el=document.getElementById('qf-n-'+k);
       if(el)el.textContent='('+map[k]+')';
@@ -1102,9 +1141,11 @@ export const TLS_SCRIPT = `
 
     var out=all.filter(function(e){
       if(incSet&&incSet.indexOf(e.id)===-1&&incSet.indexOf(e.hostname)===-1)return false;
-      if(qf==='exposed'&&!(e.future_policy_exposure||e.policy_status==='noncompliant'))return false;
+      if(qf==='retired'&&!(e.monitored===false&&(e.lifecycle_state==='retired'||e.retired)))return false;
+      if(qf==='paused'&&!(e.monitored===false&&!(e.lifecycle_state==='retired'||e.retired)))return false;
+      if(qf==='exposed'&&!(e.monitored!==false&&(e.future_policy_exposure||e.policy_status==='noncompliant')))return false;
       if(qf==='compliant'&&e.policy_status!=='compliant')return false;
-      if(qf==='unreachable'&&!(e.validity_status==='unreachable'||e.validity_status==='invalid'))return false;
+      if(qf==='unreachable'&&!(e.monitored!==false&&(e.validity_status==='unreachable'||e.validity_status==='invalid')))return false;
       if(qf==='stale'&&!e.stale)return false;
       if(prov&&e.provider!==prov)return false;
       if(ca&&e.issuing_ca!==ca)return false;
@@ -1206,14 +1247,14 @@ export const TLS_SCRIPT = `
         var apps=e.applications||[];
         var appPrimary=apps.length?apps[0]:'Unmapped';
         var appExtra=apps.length>1?' +'+(apps.length-1):'';
-        var tags=(e.stale?' <span class="tag-mini warn">Stale</span>':'')+(e.potentially_retired?' <span class="tag-mini info">Retired?</span>':'');
+        var tags=(e.stale?' <span class="tag-mini warn">Stale</span>':'')+fmtLifecycleTag(e)+(e.potentially_retired?' <span class="tag-mini info">Retired?</span>':'');
         var selCls=state.selectedEndpointId===e.id?' class="row-selected"':'';
         return '<tr'+selCls+'>'
           +'<td><div class="cell-primary"><button type="button" class="host-btn" data-endpoint="'+esc(e.id)+'" title="'+esc(e.hostname)+'">'+esc(e.hostname)+'</button>'+tags+'</div>'
           +'<div class="cell-sub" title="'+esc(apps.join(', ')||'Unmapped')+'">'+esc(appPrimary)+esc(appExtra)+'</div></td>'
           +'<td class="nowrap" title="'+esc(e.provider)+'">'+esc(fmtProvider(e.provider))+'</td>'
           +'<td><div class="ca-name" title="'+esc(e.issuing_ca||'None observed')+'">'+esc(fmtCA(e.issuing_ca))+'</div><div class="cell-sub">'+fmtExpirySub(e)+'</div></td>'
-          +'<td class="nowrap">'+fmtValidity(e.validity_status)+'</td>'
+          +'<td class="nowrap">'+fmtValidity(e.monitored===false?'not_monitored':e.validity_status)+'</td>'
           +'<td class="nowrap">'+fmtPolicy(e)+'</td>'
           +'<td class="nowrap">'+fmtPqKex(e.pq_kex_status,e.key_exchange_group)+'</td>'
           +'<td class="cell-act nowrap"><button type="button" class="btn btn-secondary btn-xs" data-endpoint="'+esc(e.id)+'" aria-label="Inspect '+esc(e.hostname)+'">Inspect</button></td>'
@@ -1264,7 +1305,7 @@ export const TLS_SCRIPT = `
       return '<article class="ep-card">'
         +'<div class="ep-card-top">'
         +'<div class="ep-card-host"><button type="button" class="host-btn" data-endpoint="'+esc(e.id)+'">'+esc(e.hostname)+'</button>'
-        +'<div class="cell-sub">'+esc(appLabel)+' · '+esc(fmtProvider(e.provider))+(e.potentially_retired?' · Retired?':'')+'</div></div>'
+        +'<div class="cell-sub">'+esc(appLabel)+' · '+esc(fmtProvider(e.provider))+(e.lifecycle_state==='retired'?' · Retired':e.lifecycle_state==='paused'?' · Paused':'')+(e.potentially_retired?' · Retired?':'')+'</div></div>'
         +'<button type="button" class="btn btn-secondary btn-xs" data-endpoint="'+esc(e.id)+'">Inspect</button>'
         +'</div>'
         +'<div class="ep-card-statuses">'+fmtValidity(e.validity_status)+fmtPolicy(e)+fmtPqKex(e.pq_kex_status,e.key_exchange_group)+'</div>'
@@ -1330,6 +1371,139 @@ export const TLS_SCRIPT = `
     }
   }
 
+  function lifecycleCopy(action){
+    if(action==='retired'){
+      return {
+        label:'Confirm retirement',
+        verb:'Confirm retirement',
+        tone:'lc-retired',
+        confirmClass:'btn-danger',
+        consequence:'The endpoint stops being probed, stops producing alerts, and leaves compliance denominators and actionable reporting. Outstanding endpoint alerts are closed as administrative retirement — not as a TLS recovery, so no recovery notification is sent. Historical observations, certificates, and audit records are preserved.',
+        reasonHint:'e.g., Domain intentionally expired 2026-12-05; permanently retired.'
+      };
+    }
+    if(action==='paused'){
+      return {
+        label:'Temporarily pause monitoring',
+        verb:'Pause monitoring',
+        tone:'lc-paused',
+        confirmClass:'btn-warn',
+        consequence:'The endpoint stops being probed and leaves alert evaluation and compliance denominators until reactivated. Outstanding alerts are closed as paused monitoring (not a TLS recovery). History is preserved.',
+        reasonHint:'e.g., Site offline for planned migration until 2026-12-12.'
+      };
+    }
+    return {
+      label:'Reactivate monitoring',
+      verb:'Reactivate monitoring',
+      tone:'',
+      confirmClass:'btn-primary',
+      consequence:'The endpoint re-enters scheduled probes, alert evaluation, and compliance denominators on the next scan. Alerts closed administratively are not restored; they re-open only if the condition is observed again.',
+      reasonHint:'e.g., Domain re-registered and serving traffic again.'
+    };
+  }
+
+  function lcActionLabel(action){
+    if(action==='retire')return 'Retired';
+    if(action==='pause')return 'Paused';
+    if(action==='reactivate')return 'Reactivated';
+    if(action==='rediscovery_preserved')return 'Discovery attempt blocked';
+    return String(action||'Changed');
+  }
+
+  function renderLifecycleSection(d){
+    var st=d.endpoint.monitoring_status||d.endpoint.lifecycle_state||(d.endpoint.monitoring_eligible===false?'paused':'active');
+    var copy=lifecycleCopy(st);
+    var pillHtml=st==='retired'?pill('','Retired — excluded'):st==='paused'?pill('warn','Paused — excluded'):pill('ok','Monitored');
+    var html='<div class="drawer-section"><h3>Monitoring lifecycle</h3>'
+      +'<div class="lc-card '+copy.tone+'">'
+      +'<div class="lc-head">'+pillHtml
+      +(d.endpoint.monitoring_eligible===false?pill('info','Not probed · not alerted · not counted'):pill('','Included in portfolio denominators'))
+      +'</div>'
+      +'<div class="lc-meta">'+esc(d.endpoint.lifecycle_guidance||'')+'</div>'
+      +(d.endpoint.lifecycle_changed_at
+        ?'<div class="lc-meta">Last changed <strong>'+esc(fmtDateTime(d.endpoint.lifecycle_changed_at))+'</strong>'+(d.endpoint.lifecycle_changed_by?' by '+esc(d.endpoint.lifecycle_changed_by):'')+'</div>'
+        :'')
+      +'<div class="lc-actions">'
+      +(st==='active'
+        ?'<button type="button" class="btn btn-secondary btn-small" data-lc-action="paused">Temporarily pause monitoring</button>'
+          +'<button type="button" class="btn btn-danger btn-small" data-lc-action="retired">Confirm retirement</button>'
+        :st==='paused'
+          ?'<button type="button" class="btn btn-primary btn-small" data-lc-action="active">Reactivate monitoring</button>'
+            +'<button type="button" class="btn btn-danger btn-small" data-lc-action="retired">Confirm retirement</button>'
+          :'<button type="button" class="btn btn-secondary btn-small" data-lc-action="active">Reactivate monitoring</button>')
+      +'</div>'
+      +'<div id="lc-confirm-host"></div>'
+      +'</div>';
+
+    if(d.lifecycle_events&&d.lifecycle_events.length){
+      html+='<div style="margin-top:12px"><h4 style="font-size:12.5px;margin:0 0 6px">Lifecycle audit trail</h4><ul class="lc-audit">'
+        +d.lifecycle_events.map(function(ev){
+          return '<li><strong>'+esc(lcActionLabel(ev.action))+'</strong> · '+esc(ev.previous_lifecycle_state)+' → '+esc(ev.new_lifecycle_state)
+            +' · <span class="num">'+esc(fmtDateTime(ev.created_at))+'</span>'
+            +(ev.actor_email?' · '+esc(ev.actor_email):'')
+            +(ev.alerts_resolved?' · '+esc(ev.alerts_resolved)+' alert(s) closed administratively':'')
+            +'<div class="hint">'+esc(ev.reason||'No reason recorded')+'</div></li>';
+        }).join('')+'</ul></div>';
+    }else{
+      html+='<p class="hint" style="margin:10px 0 0">No lifecycle changes recorded for this endpoint.</p>';
+    }
+
+    return html+'</div>';
+  }
+
+  function showLifecycleConfirm(endpoint, action){
+    var host=document.getElementById('lc-confirm-host');
+    if(!host)return;
+    var copy=lifecycleCopy(action);
+    host.innerHTML='<div class="lc-confirm" role="group" aria-label="'+esc(copy.label)+'">'
+      +'<h4>'+esc(copy.label)+' · '+esc(endpoint.hostname)+'</h4>'
+      +'<p class="hint" style="margin:0 0 8px">'+esc(copy.consequence)+'</p>'
+      +'<div class="field"><label for="lc-reason">Operator reason (required)</label>'
+      +'<input id="lc-reason" type="text" maxlength="500" required placeholder="'+esc(copy.reasonHint)+'"></div>'
+      +'<div class="btn-row"><button type="button" class="btn '+copy.confirmClass+' btn-small" id="lc-confirm-btn">'+esc(copy.verb)+'</button>'
+      +'<button type="button" class="btn btn-secondary btn-small" id="lc-cancel-btn">Cancel</button></div>'
+      +'<div id="lc-msg" class="msg" style="margin-top:8px" role="status" aria-live="polite"></div></div>';
+    var reasonEl=document.getElementById('lc-reason');
+    if(reasonEl)try{reasonEl.focus()}catch(e){}
+    document.getElementById('lc-cancel-btn').addEventListener('click',function(){host.innerHTML=''});
+    document.getElementById('lc-confirm-btn').addEventListener('click',function(){
+      var reason=(reasonEl.value||'').trim();
+      if(reason.length<4){
+        setMsg('lc-msg','Enter an operator reason of at least 4 characters.','err');
+        try{reasonEl.focus()}catch(e){}
+        return;
+      }
+      setMsg('lc-msg','Applying monitoring change…','info');
+      api('/api/admin/tls/endpoints/'+encodeURIComponent(endpoint.id),'PATCH',{monitoring_status:action,reason:reason})
+        .then(function(res){
+          var note=res.changed
+            ? 'Monitoring status is now "'+res.monitoring_status+'". Probes, alerting and denominators updated for this endpoint.'
+            : 'Monitoring status was already "'+res.monitoring_status+'".';
+          if(res.alerts_resolved){
+            note+=' '+res.alerts_resolved+' alert(s) closed administratively — not reported as a TLS recovery.';
+          }
+          setMsg('global-msg',note,'ok');
+          return refreshAfterLifecycleChange();
+        })
+        .catch(function(err){setMsg('lc-msg',err.message,'err')});
+    });
+  }
+
+  // A lifecycle change must refresh every affected surface immediately: the
+  // inventory table, the executive summary denominators, the alert displays
+  // (when visible), and this drawer.
+  function refreshAfterLifecycleChange(){
+    state.allEndpoints=null;
+    var tasks=[
+      api('/api/admin/tls/summary').then(renderSummary).catch(function(){}),
+      loadEndpoints(true).catch(function(){})
+    ];
+    if(state.ui.tab==='settings')tasks.push(loadSettings().catch(function(){}));
+    return Promise.all(tasks).then(function(){
+      if(state.selectedEndpointId)openEndpointDetail(state.selectedEndpointId);
+    });
+  }
+
   function openEndpointDetail(id,triggerEl){
     state.selectedEndpointId=id;
     if(triggerEl)state.lastFocusEl=triggerEl;
@@ -1355,25 +1529,34 @@ export const TLS_SCRIPT = `
       }
       var ass=obs.assessment||{};
       var epCompat={policy_status:obs.policy_status,future_policy_exposure:Boolean(ass.future_policy_exposure)};
-      var actionTone=obs.validity_status==='invalid'||obs.validity_status==='unreachable'?'callout-bad':ass.requires_operator_action?'callout-warn':'callout-info';
+      // Retired/paused endpoints keep their last recorded evidence, but it must
+      // never read as a current, actionable TLS failure.
+      var excluded=d.endpoint.monitoring_eligible===false;
+      var actionTone=excluded?'callout-info':obs.validity_status==='invalid'||obs.validity_status==='unreachable'?'callout-bad':ass.requires_operator_action?'callout-warn':'callout-info';
 
       var html='<div class="chips" style="margin-bottom:12px">'
-        +pill(obs.validity_status==='valid'?'ok':obs.validity_status==='expiring_soon'?'warn':'bad','Validity: '+obs.validity_status.replace(/_/g,' '))
-        +pill(ass.future_policy_exposure?'warn':obs.policy_status==='compliant'?'ok':obs.policy_status==='noncompliant'?'bad':'','Policy: '+(ass.future_policy_exposure?'future-policy exposure':obs.policy_status.replace(/_/g,' ')))
+        +(excluded?pill('','Not monitored')+pill('','Policy: not applicable')
+          :pill(obs.validity_status==='valid'?'ok':obs.validity_status==='expiring_soon'?'warn':'bad','Validity: '+obs.validity_status.replace(/_/g,' '))
+            +pill(ass.future_policy_exposure?'warn':obs.policy_status==='compliant'?'ok':obs.policy_status==='noncompliant'?'bad':'','Policy: '+(ass.future_policy_exposure?'future-policy exposure':obs.policy_status.replace(/_/g,' '))))
         +pill(obs.pq_kex_status==='verified_hybrid_pq'?'ok':'','PQ KEX: '+(obs.pq_kex_status==='verified_hybrid_pq'?'Hybrid PQ':obs.pq_kex_status.replace(/_/g,' ')))
         +pill('','PQ Auth: '+obs.pq_auth_status.replace(/_/g,' '))
         +pill('info','MTC: '+obs.mtc_status.replace(/_/g,' '))
         +'</div>';
+      if(excluded){
+        html+='<p class="hint" style="margin:-4px 0 12px">The evidence below was recorded before monitoring was excluded and is retained for history only; it is not an actionable health signal.</p>';
+      }
 
       html+='<div class="callout '+actionTone+'"><div class="callout-body">'
-        +'<div class="callout-title">Recommended operator guidance</div>'
-        +'<div class="callout-detail">'+esc(ass.recommended_action||'No operator action currently required.')+'</div>'
+        +'<div class="callout-title">'+(excluded?'Monitoring status':'Recommended operator guidance')+'</div>'
+        +'<div class="callout-detail">'+esc(excluded?(d.endpoint.lifecycle_guidance||ass.recommended_action||''):(ass.recommended_action||'No operator action currently required.'))+'</div>'
         +'</div></div>';
 
       if(d.endpoint.eligibility_reason==='potentially_retired_asset'){
         html+='<div class="callout callout-info"><div class="callout-body"><div class="callout-title">Potentially retired asset</div>'
           +'<div class="callout-detail">Flagged for operator verification before any DNS or registrar changes.</div></div></div>';
       }
+
+      html+=renderLifecycleSection(d);
 
       html+='<div class="kv-grid">'
         +'<div><div class="kv-label">TLS / Cipher</div><div class="kv-val">'+esc(obs.tls_version||'—')+'<div style="margin-top:2px"><code>'+esc(obs.cipher_suite||'—')+'</code></div></div></div>'
@@ -1385,14 +1568,16 @@ export const TLS_SCRIPT = `
         +'</div>';
 
       if(obs.tls_error||obs.dns_error){
-        html+='<div class="msg msg-err"><strong>Connection diagnostic:</strong> '+esc(obs.tls_error||obs.dns_error)+'</div>';
+        html+= excluded
+          ? '<div class="msg"><strong>Historical connection diagnostic:</strong> '+esc(obs.tls_error||obs.dns_error)+' (recorded before monitoring was excluded)</div>'
+          : '<div class="msg msg-err"><strong>Connection diagnostic:</strong> '+esc(obs.tls_error||obs.dns_error)+'</div>';
       }
 
       var rulesHtml=(ass.rules||[]).map(function(r){
-        var tone=r.status==='fail'?(ass.future_policy_exposure?'warn':'bad'):'';
+        var tone=excluded?'':(r.status==='fail'?(ass.future_policy_exposure?'warn':'bad'):'');
         return '<div class="chain-card'+(tone?' '+tone:'')+'">'
           +'<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
-          +pill(r.status==='pass'?'ok':r.status==='fail'?(ass.future_policy_exposure?'warn':'bad'):'info',r.status)
+          +pill(r.status==='pass'?'ok':r.status==='fail'?(excluded?'':ass.future_policy_exposure?'warn':'bad'):'info',r.status)
           +pill('',r.kind)
           +'<strong>'+esc(r.title)+'</strong>'
           +(r.effective_date?'<span class="muted">effective '+esc(r.effective_date)+'</span>':'')
@@ -1444,13 +1629,14 @@ export const TLS_SCRIPT = `
         }).join('')+'</div>';
       }
 
-      html+='<div class="drawer-section"><h3>Record operator acknowledgment</h3>'
+      html+='<div class="drawer-section"><h3>Advisory acknowledgment <span class="tag-mini info">Does not change monitoring</span></h3>'
+        +'<p class="hint" style="margin:0 0 8px">An acknowledgment records a note against a rule only. It does <strong>not</strong> stop scheduled probes, suppress open alerts, or remove this endpoint from compliance denominators, and it never confirms retirement. Use the monitoring lifecycle controls above for those decisions.</p>'
         +'<form id="ack-form">'
         +'<div class="form-grid-2">'
         +'<div class="field"><label for="ack-rule">Rule ID</label><input id="ack-rule" type="text" value="policy-noncompliant" required></div>'
-        +'<div class="field"><label for="ack-reason">Reason</label><input id="ack-reason" type="text" placeholder="e.g., Monitoring GTS WE1 rotation ahead of Feb 15" required></div>'
+        +'<div class="field"><label for="ack-reason">Reason</label><input id="ack-reason" type="text" placeholder="e.g., Tracking GTS WE1 rotation ahead of Feb 15" required></div>'
         +'</div>'
-        +'<button type="submit" class="btn btn-secondary btn-small">Record acknowledgment</button></form><div id="ack-msg" class="msg" style="margin-top:8px"></div></div>';
+        +'<button type="submit" class="btn btn-secondary btn-small">Record advisory acknowledgment</button></form><div id="ack-msg" class="msg" style="margin-top:8px" role="status" aria-live="polite"></div></div>';
 
       if(!(state.settings&&state.settings.github_dispatch_configured)){
         var sched=getScanSchedule();
@@ -1460,6 +1646,13 @@ export const TLS_SCRIPT = `
       }
 
       document.getElementById('detail-body').innerHTML=html;
+      // Delegated lifecycle action handler (assignment, not addEventListener, so
+      // re-rendering the drawer never stacks duplicate listeners).
+      document.getElementById('detail-body').onclick=function(ev){
+        var lcBtn=ev.target.closest('button[data-lc-action]');
+        if(!lcBtn)return;
+        showLifecycleConfirm(d.endpoint,lcBtn.getAttribute('data-lc-action'));
+      };
       document.getElementById('ack-form').addEventListener('submit',function(ev){
         ev.preventDefault();
         api('/api/admin/tls/acknowledgments','POST',{
@@ -1784,13 +1977,24 @@ export const TLS_SCRIPT = `
     }else{
       resHost.innerHTML='<div class="table-wrap"><table class="table"><thead><tr><th>Resolved Incident</th><th>Severity</th><th>Affected</th><th>First Seen</th><th>Resolved</th></tr></thead><tbody>'
         +resolvedAlerts.slice(0,25).map(function(a){
-          return '<tr><td><strong>'+esc(a.title)+'</strong><div class="hint">'+esc(a.detail)+'</div></td>'
+          return '<tr><td><strong>'+esc(a.title)+'</strong><div class="hint">'+esc(a.detail)+'</div>'
+            +'<div class="hint">'+resolutionLabel(a)+(a.resolution_note?' · '+esc(a.resolution_note):'')+'</div></td>'
             +'<td class="nowrap">'+pill('',a.severity)+'</td>'
             +'<td class="nowrap num">'+esc(a.affected_count||1)+'</td>'
             +'<td class="nowrap num">'+esc(fmtDateTime(a.first_detected_at||a.first_seen_at||a.opened_at||a.created_at))+'</td>'
             +'<td class="nowrap num">'+esc(fmtDateTime(a.resolved_at||a.last_seen_at))+'</td></tr>';
         }).join('')+'</tbody></table></div>';
     }
+  }
+
+  // A closed alert must say why it closed: a real TLS recovery is materially
+  // different from an administrative retirement or a paused endpoint.
+  function resolutionLabel(a){
+    var k=a.resolution_kind;
+    if(k==='administrative_retirement')return pill('','Closed · administrative retirement');
+    if(k==='monitoring_paused')return pill('','Closed · monitoring paused');
+    if(k==='monitoring_disabled')return pill('','Closed · monitoring disabled');
+    return pill('ok','Closed · recovered');
   }
 
   function renderRescanStatus(st){

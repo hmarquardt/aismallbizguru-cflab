@@ -11,6 +11,17 @@ export type EndpointProvider =
 
 export type ProxyStatus = 'proxied' | 'dns_only' | 'direct' | 'unknown';
 
+// Operator-controlled endpoint lifecycle. Never derived from a probe result:
+// an unreachable host stays `active` until an operator confirms retirement.
+export type EndpointLifecycleState = 'active' | 'paused' | 'retired';
+
+export type EndpointLifecycleAction = 'retire' | 'pause' | 'reactivate' | 'rediscovery_preserved';
+
+// Why an alert stopped being open. Only `recovered` may produce a recovery
+// notification; the administrative kinds mean monitoring stopped, not that TLS
+// recovered.
+export type AlertResolutionKind = 'recovered' | 'administrative_retirement' | 'monitoring_paused' | 'monitoring_disabled';
+
 // Dimension A: Current TLS validity
 export type ValidityStatus = 'valid' | 'expiring_soon' | 'invalid' | 'unreachable' | 'unverified';
 
@@ -235,11 +246,32 @@ export interface EndpointRow {
   proxy_status: ProxyStatus;
   monitoring_eligible: number;
   eligibility_reason: string | null;
+  lifecycle_state: EndpointLifecycleState;
+  lifecycle_reason: string | null;
+  lifecycle_changed_at: string | null;
+  lifecycle_changed_by: string | null;
   active: number;
   last_verified_at: string | null;
   notes: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface EndpointLifecycleEventRow {
+  id: string;
+  endpoint_id: string;
+  action: EndpointLifecycleAction;
+  previous_lifecycle_state: EndpointLifecycleState;
+  new_lifecycle_state: EndpointLifecycleState;
+  previous_monitoring_eligible: number;
+  new_monitoring_eligible: number;
+  previous_eligibility_reason: string | null;
+  new_eligibility_reason: string | null;
+  reason: string;
+  alerts_resolved: number;
+  actor_user_id: string;
+  actor_email: string;
+  created_at: string;
 }
 
 export interface ProviderIntelRow {

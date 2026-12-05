@@ -31,10 +31,22 @@ import {
 } from './queries';
 import {
   ingestProbeRun,
+  loadActivePolicy,
   loadThresholds,
   normalizeEndpointId,
+  rebuildDailySummary,
   validateRunSubmission,
 } from './storage';
+import {
+  LIFECYCLE_ACTION_FOR_STATE,
+  lifecycleStateOf,
+  lifecycleTransition,
+  normalizeLifecycleReason,
+  parseLifecycleState,
+  recordLifecycleEvent,
+  resolveEndpointAlertsForLifecycle,
+} from './lifecycle';
+import type { EndpointLifecycleState } from './types';
 import { sendTransactionalEmail } from '../auth/email';
 
 const MAX_RESCANS_PER_HOUR = 4;
@@ -173,6 +185,7 @@ tlsAdminRoutes.get('/endpoints', async c => {
     provider: q.provider || undefined,
     policy_status: q.policy_status || undefined,
     validity_status: q.validity_status || undefined,
+    monitoring_status: q.monitoring_status || undefined,
     ca: q.ca || undefined,
     application: q.application || undefined,
     search: q.search || undefined,
@@ -193,21 +206,68 @@ tlsAdminRoutes.post('/endpoints', async c => {
   const apps = Array.isArray(body.applications)
     ? body.applications.filter((a): a is string => typeof a === 'string' && a.trim() !== '').map(a => a.trim().slice(0, 80))
     : [];
-  const eligible = body.monitoring_eligible === false ? 0 : 1;
   const nowIso = new Date().toISOString();
+  const user = c.get('user');
+  const actorId = user?.id ?? 'admin';
+  const actorEmail = user?.email ?? 'admin';
+
+  const existing = await c.env.DB.prepare(
+    `SELECT id, hostname, monitoring_eligible, eligibility_reason, lifecycle_state, lifecycle_reason, notes
+     FROM tls_endpoints WHERE id = ?`,
+  ).bind(id).first<{
+    id: string; hostname: string; monitoring_eligible: number; eligibility_reason: string | null;
+    lifecycle_state: string | null; lifecycle_reason: string | null; notes: string | null;
+  }>();
+
+  const explicitStatus = body.monitoring_status === undefined ? null : parseLifecycleState(body.monitoring_status);
+  if (body.monitoring_status !== undefined && !explicitStatus) {
+    throw new ApiError(400, 'invalid_input', "monitoring_status must be 'active', 'paused', or 'retired'");
+  }
+  const legacyEligible = body.monitoring_eligible === undefined ? null : body.monitoring_eligible !== false;
+  if (explicitStatus !== null && legacyEligible !== null) {
+    throw new ApiError(400, 'invalid_input', 'Provide either monitoring_status or monitoring_eligible, not both');
+  }
+
+  const currentState = existing ? lifecycleStateOf(existing) : null;
+  let requestedState: EndpointLifecycleState = explicitStatus ?? (legacyEligible === false ? 'paused' : 'active');
+  let lifecycleReason: string | null = null;
+  let lifecyclePreserved = false;
+
+  if (currentState !== null && requestedState !== currentState) {
+    if (explicitStatus === null && requestedState === 'active') {
+      // Inventory rediscovery/upsert can never silently reactivate a paused or
+      // retired endpoint: the operator state wins until reactivated explicitly.
+      requestedState = currentState;
+      lifecyclePreserved = true;
+    } else {
+      // A real lifecycle transition must always carry an operator reason.
+      lifecycleReason = normalizeLifecycleReason(body.reason);
+    }
+  } else if (currentState === null && requestedState !== 'active') {
+    lifecycleReason = normalizeLifecycleReason(body.reason);
+  }
+
+  const transition = lifecycleTransition(requestedState);
+  const stateChanged = currentState !== null && currentState !== requestedState;
+  const finalLifecycleReason = stateChanged
+    ? lifecycleReason
+    : (existing?.lifecycle_reason ?? lifecycleReason);
 
   await c.env.DB.prepare(
     `INSERT INTO tls_endpoints (
        id, hostname, port, provider, ownership, discovery_source, applications_json,
-       proxy_status, monitoring_eligible, eligibility_reason, active, last_verified_at, notes, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+       proxy_status, monitoring_eligible, eligibility_reason, lifecycle_state, lifecycle_reason,
+       active, last_verified_at, notes, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        provider = excluded.provider,
        applications_json = excluded.applications_json,
        proxy_status = excluded.proxy_status,
        monitoring_eligible = excluded.monitoring_eligible,
        eligibility_reason = excluded.eligibility_reason,
-       notes = excluded.notes,
+       lifecycle_state = excluded.lifecycle_state,
+       lifecycle_reason = excluded.lifecycle_reason,
+       notes = COALESCE(excluded.notes, tls_endpoints.notes),
        last_verified_at = excluded.last_verified_at,
        updated_at = excluded.updated_at`,
   ).bind(
@@ -216,15 +276,52 @@ tlsAdminRoutes.post('/endpoints', async c => {
     typeof body.discovery_source === 'string' ? body.discovery_source.slice(0, 120) : 'manual',
     JSON.stringify(apps),
     proxyStatus,
-    eligible,
-    typeof body.eligibility_reason === 'string' ? body.eligibility_reason.slice(0, 200) : null,
+    transition.monitoring_eligible,
+    transition.eligibility_reason,
+    requestedState,
+    finalLifecycleReason,
     nowIso,
     typeof body.notes === 'string' ? body.notes.slice(0, 500) : null,
     nowIso,
     nowIso,
   ).run();
 
-  return c.json({ id, hostname, port, provider, applications: apps, monitoring_eligible: eligible === 1 }, 201);
+  let auditEventId: string | null = null;
+  if (lifecyclePreserved || stateChanged) {
+    auditEventId = await recordLifecycleEvent(c.env.DB, {
+      endpointId: id,
+      action: lifecyclePreserved ? 'rediscovery_preserved' : (LIFECYCLE_ACTION_FOR_STATE[requestedState] ?? 'reactivate'),
+      previousState: currentState ?? 'active',
+      newState: requestedState,
+      previousEligible: existing?.monitoring_eligible ?? 1,
+      newEligible: transition.monitoring_eligible,
+      previousEligibilityReason: existing?.eligibility_reason ?? null,
+      newEligibilityReason: transition.eligibility_reason,
+      reason: lifecycleReason
+        ?? (lifecyclePreserved
+          ? 'Inventory rediscovery attempted to change monitoring state; operator lifecycle state preserved.'
+          : 'Endpoint lifecycle change'),
+      alertsResolved: 0,
+      actorUserId: actorId,
+      actorEmail,
+      createdAt: nowIso,
+    });
+  }
+
+  return c.json({
+    id,
+    hostname,
+    port,
+    provider,
+    applications: apps,
+    monitoring_eligible: transition.monitoring_eligible === 1,
+    monitoring_status: requestedState,
+    lifecycle_state: requestedState,
+    eligibility_reason: transition.eligibility_reason,
+    lifecycle_reason: finalLifecycleReason,
+    lifecycle_preserved: lifecyclePreserved,
+    lifecycle_event_id: auditEventId,
+  }, 201);
 });
 
 tlsAdminRoutes.get('/endpoints/:id', async c => {
@@ -234,24 +331,141 @@ tlsAdminRoutes.get('/endpoints/:id', async c => {
   return c.json(detail);
 });
 
+// Operator-controlled endpoint lifecycle: retire, pause, or reactivate monitoring.
+//
+// `PATCH /api/admin/tls/endpoints/:id` with `{ monitoring_status, reason }` is the
+// supported way to change monitoring eligibility. Every transition requires a
+// reason, appends an immutable audit row, resolves the endpoint's outstanding alerts
+// as administrative (never as a TLS recovery), and immediately rebuilds the daily
+// rollup and alert evaluation so inventory, summary, and alert views agree.
 tlsAdminRoutes.patch('/endpoints/:id', async c => {
   const id = decodeURIComponent(c.req.param('id'));
-  const existing = await c.env.DB.prepare('SELECT id, monitoring_eligible, eligibility_reason, notes, active FROM tls_endpoints WHERE id = ?')
-    .bind(id).first<{ id: string; monitoring_eligible: number; eligibility_reason: string | null; notes: string | null; active: number }>();
+  const existing = await c.env.DB.prepare(
+    `SELECT id, hostname, port, monitoring_eligible, eligibility_reason, notes, active,
+            lifecycle_state, lifecycle_reason, lifecycle_changed_at, lifecycle_changed_by
+     FROM tls_endpoints WHERE id = ?`,
+  ).bind(id).first<{
+    id: string; hostname: string; port: number; monitoring_eligible: number; eligibility_reason: string | null;
+    notes: string | null; active: number; lifecycle_state: string | null; lifecycle_reason: string | null;
+    lifecycle_changed_at: string | null; lifecycle_changed_by: string | null;
+  }>();
   if (!existing) throw new ApiError(404, 'not_found', 'Endpoint not found');
+
   const body = await readJsonBody(c.req.raw);
-  const eligible = body.monitoring_eligible === undefined ? existing.monitoring_eligible : (body.monitoring_eligible ? 1 : 0);
-  const active = body.active === undefined ? existing.active : (body.active ? 1 : 0);
-  const reason = body.eligibility_reason === undefined
-    ? existing.eligibility_reason
-    : (typeof body.eligibility_reason === 'string' ? body.eligibility_reason.slice(0, 200) : null);
+  const explicitStatus = body.monitoring_status === undefined ? null : parseLifecycleState(body.monitoring_status);
+  if (body.monitoring_status !== undefined && !explicitStatus) {
+    throw new ApiError(400, 'invalid_input', "monitoring_status must be 'active', 'paused', or 'retired'");
+  }
+  const legacyEligible = body.monitoring_eligible === undefined ? null : body.monitoring_eligible !== false;
+  if (explicitStatus !== null && legacyEligible !== null) {
+    throw new ApiError(400, 'invalid_input', 'Provide either monitoring_status or monitoring_eligible, not both');
+  }
+
   const notes = body.notes === undefined
     ? existing.notes
     : (typeof body.notes === 'string' ? body.notes.slice(0, 500) : null);
+  const active = body.active === undefined ? existing.active : (body.active ? 1 : 0);
+  const currentState = lifecycleStateOf(existing);
+  const requestedState: EndpointLifecycleState | null = explicitStatus
+    ?? (legacyEligible === null ? null : (legacyEligible ? 'active' : 'paused'));
+
+  if (requestedState === null) {
+    // Notes/active-only edit: monitoring semantics unchanged, no lifecycle audit.
+    await c.env.DB.prepare('UPDATE tls_endpoints SET notes = ?, active = ?, updated_at = ? WHERE id = ?')
+      .bind(notes, active, new Date().toISOString(), id).run();
+    return c.json({
+      id,
+      hostname: existing.hostname,
+      port: existing.port,
+      lifecycle_state: currentState,
+      monitoring_status: currentState,
+      monitoring_eligible: existing.monitoring_eligible === 1,
+      eligibility_reason: existing.eligibility_reason,
+      lifecycle_reason: existing.lifecycle_reason,
+      notes,
+      active: active === 1,
+      changed: false,
+      alerts_resolved: 0,
+      lifecycle_event_id: null,
+    });
+  }
+
+  const reason = normalizeLifecycleReason(body.reason);
+  const transition = lifecycleTransition(requestedState);
+  const stateChanged = requestedState !== currentState;
+  const nowIso = new Date().toISOString();
+  const user = c.get('user');
+  const actorId = user?.id ?? 'admin';
+  const actorEmail = user?.email ?? 'admin';
+
+  // Leaving active monitoring closes the endpoint's outstanding alerts as an
+  // administrative consequence. No recovery email is ever sent for this path.
+  const resolvedAlertIds = requestedState === 'active'
+    ? []
+    : await resolveEndpointAlertsForLifecycle(c.env.DB, id, requestedState, reason, actorEmail, nowIso);
   await c.env.DB.prepare(
-    'UPDATE tls_endpoints SET monitoring_eligible = ?, eligibility_reason = ?, notes = ?, active = ?, updated_at = ? WHERE id = ?',
-  ).bind(eligible, reason, notes, active, new Date().toISOString(), id).run();
-  return c.json({ id, monitoring_eligible: eligible === 1, eligibility_reason: reason, notes, active: active === 1 });
+    `UPDATE tls_endpoints
+     SET monitoring_eligible = ?, eligibility_reason = ?, lifecycle_state = ?, lifecycle_reason = ?,
+         lifecycle_changed_at = ?, lifecycle_changed_by = ?, notes = ?, active = ?, updated_at = ?
+     WHERE id = ?`,
+  ).bind(
+    transition.monitoring_eligible,
+    transition.eligibility_reason,
+    requestedState,
+    stateChanged ? reason : (existing.lifecycle_reason ?? reason),
+    stateChanged ? nowIso : existing.lifecycle_changed_at,
+    stateChanged ? actorEmail : existing.lifecycle_changed_by,
+    notes,
+    active,
+    nowIso,
+    id,
+  ).run();
+
+  let lifecycleEventId: string | null = null;
+  if (stateChanged) {
+    lifecycleEventId = await recordLifecycleEvent(c.env.DB, {
+      endpointId: id,
+      action: LIFECYCLE_ACTION_FOR_STATE[requestedState] ?? 'reactivate',
+      previousState: currentState,
+      newState: requestedState,
+      previousEligible: existing.monitoring_eligible,
+      newEligible: transition.monitoring_eligible,
+      previousEligibilityReason: existing.eligibility_reason,
+      newEligibilityReason: transition.eligibility_reason,
+      reason,
+      alertsResolved: resolvedAlertIds.length,
+      actorUserId: actorId,
+      actorEmail,
+      createdAt: nowIso,
+    });
+  }
+
+  // Keep the daily rollup and the alert projection consistent with the new state
+  // immediately, so the drawer, inventory, summary, and alert views agree.
+  const policy = await loadActivePolicy(c.env.DB);
+  await rebuildDailySummary(c.env.DB, nowIso.slice(0, 10), policy.version, nowIso);
+  const alerts = await evaluateTlsAlerts(c.env);
+
+  return c.json({
+    id,
+    hostname: existing.hostname,
+    port: existing.port,
+    lifecycle_state: requestedState,
+    monitoring_status: requestedState,
+    monitoring_eligible: transition.monitoring_eligible === 1,
+    eligibility_reason: transition.eligibility_reason,
+    lifecycle_reason: stateChanged ? reason : (existing.lifecycle_reason ?? reason),
+    lifecycle_changed_at: stateChanged ? nowIso : existing.lifecycle_changed_at,
+    lifecycle_changed_by: stateChanged ? actorEmail : existing.lifecycle_changed_by,
+    notes,
+    active: active === 1,
+    changed: stateChanged,
+    alerts_resolved: resolvedAlertIds.length,
+    resolved_alert_ids: resolvedAlertIds,
+    recovery_notifications_sent: false,
+    lifecycle_event_id: lifecycleEventId,
+    alerts,
+  });
 });
 
 tlsAdminRoutes.get('/trends', async c => {

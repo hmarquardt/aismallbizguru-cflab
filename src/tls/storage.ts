@@ -269,17 +269,22 @@ export async function ingestProbeRun(
 
     let endpoint = endpointMap.get(endpointId);
     if (!endpoint) {
+      // Probe ingest may register a previously unseen hostname, but it can never
+      // touch an existing endpoint's lifecycle state: discovering a hostname again
+      // must not silently reactivate a paused or retired endpoint.
       await db.prepare(
         `INSERT OR IGNORE INTO tls_endpoints (
            id, hostname, port, provider, ownership, discovery_source, applications_json,
-           proxy_status, monitoring_eligible, active, last_verified_at, created_at, updated_at
-         ) VALUES (?, ?, ?, 'unknown', 'first-party', 'probe-submission', '[]', 'unknown', 1, 1, ?, ?, ?)`,
+           proxy_status, monitoring_eligible, lifecycle_state, active, last_verified_at, created_at, updated_at
+         ) VALUES (?, ?, ?, 'unknown', 'first-party', 'probe-submission', '[]', 'unknown', 1, 'active', 1, ?, ?, ?)`,
       ).bind(endpointId, hostname, port, observedAt, nowIso, nowIso).run();
       unknownRegistered += 1;
       endpoint = {
         id: endpointId, hostname, port, provider: 'unknown', ownership: 'first-party',
         discovery_source: 'probe-submission', applications_json: '[]', proxy_status: 'unknown',
-        monitoring_eligible: 1, eligibility_reason: null, active: 1,
+        monitoring_eligible: 1, eligibility_reason: null,
+        lifecycle_state: 'active', lifecycle_reason: null, lifecycle_changed_at: null, lifecycle_changed_by: null,
+        active: 1,
         last_verified_at: observedAt, notes: null, created_at: nowIso, updated_at: nowIso,
       };
       endpointMap.set(endpointId, endpoint);

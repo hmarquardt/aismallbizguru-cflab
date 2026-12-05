@@ -180,7 +180,7 @@ No production deployments, secrets, DNS records, or SSL settings have been modif
 - Open **`/tls-readiness`** (linked as **TLS & Cryptographic Readiness** in CFLab header navigation).
 - Review the five headline answers on the **Executive Summary** tab.
 - Watch the 26 `GTS WE1` endpoints weekly; Cloudflare/Google Trust Services are expected to rotate `WE1` ahead of **2027-03-15**. If any endpoint still chains to `WE1` on our internal target (**2027-02-15**), manually switch its Cloudflare Universal SSL CA (e.g., to Let's Encrypt) via the Cloudflare dashboard — CF Lab never auto-mutates SSL settings.
-- Clean up stale `karengpt.site` DNS/GitHub Pages CNAME (either re-register domain, remove CNAME from `hmarquardt/karengpt`, or mark endpoint `monitoring_eligible: false` in the API/inventory).
+- A dead or intentionally expired host is **retired through the endpoint lifecycle**, never by acknowledging an alert. See [Endpoint lifecycle management](#9-endpoint-lifecycle-management-retire--pause--reactivate).
 
 ### Running a manual local probe
 ```bash
@@ -208,12 +208,98 @@ TLS_PROBE_INGEST_TOKEN=... node scripts/tls/probe.mjs \
 
 ---
 
-## Dashboard UI Refinement & Visual Evidence
+## 9. Endpoint lifecycle management (retire / pause / reactivate)
+
+A probe result is **evidence**, never a decision. An unreachable host stays `active` until an
+operator records a lifecycle decision; acknowledging an alert records a note and deliberately
+changes nothing about monitoring.
+
+### States
+
+| State | `lifecycle_state` | `monitoring_eligible` | `eligibility_reason` | Scheduled probes | Alert evaluation | Compliance denominators | Actionable reporting |
+| --- | --- | ---: | --- | --- | --- | --- | --- |
+| Monitored | `active` | 1 | `NULL` | Included | Included | Included | Included |
+| Temporarily paused | `paused` | 0 | `monitoring_paused` | Excluded | Excluded | Excluded | Excluded (labelled "Not monitored") |
+| Confirmed retirement | `retired` | 0 | `confirmed_retired` | Excluded | Excluded | Excluded | Excluded (labelled "Retired") |
+
+`active = 1` is retained in every state: a retired endpoint stays in the inventory so all
+observations, certificates, chains, alerts, acknowledgments, and lifecycle audit rows remain
+readable in the drawer and in the JSON/CSV exports.
+
+### API (human administrator session only)
+
+`PATCH /api/admin/tls/endpoints/:id` — the only supported way to change monitoring eligibility:
+
+```json
+{ "monitoring_status": "retired", "reason": "Domain intentionally expired 2026-12-05; permanently retired." }
+```
+
+* `monitoring_status` ∈ `active` | `paused` | `retired`; `monitoring_eligible` is rejected when combined with it.
+* `reason` is **required** (≥ 4 characters, ≤ 500) for every transition and is stored verbatim in the audit trail.
+* The response reports `changed`, `monitoring_status`, `alerts_resolved`, `resolved_alert_ids`,
+  `recovery_notifications_sent: false`, and `lifecycle_event_id`.
+* A notes-only edit (`notes`, or the legacy `active` flag) does not touch monitoring semantics or the audit trail.
+
+Each transition, in one request:
+
+1. resolves the endpoint's `open`/`acknowledged` alerts with
+   `resolution_kind = administrative_retirement | monitoring_paused` and an explanatory
+   `resolution_note` — **no recovery notification is ever sent** because the TLS condition was
+   never proven to have recovered;
+2. appends an immutable row to `tls_endpoint_lifecycle_events`
+   (`retire` | `pause` | `reactivate` | `rediscovery_preserved`, previous/new state, eligibility,
+   reason, alerts resolved, actor id/email, timestamp);
+3. rebuilds the current day's `tls_daily_summaries` rollup and re-evaluates alerts, so inventory,
+   summary denominators, and alert displays agree immediately.
+
+### Guarantees
+
+* **No silent reactivation.** `POST /api/admin/tls/endpoints` (manual and inventory-discovery
+  upserts) preserves an existing `paused`/`retired` state and records a `rediscovery_preserved`
+  audit row when a caller explicitly asks for monitoring; only an explicit, reasoned
+  `monitoring_status: "active"` reactivates. Probe ingest can register a new hostname but never
+  modifies an existing endpoint's lifecycle.
+* **No misleading recovery.** Leaving the monitored set is never reported as a recovery: correlated
+  incidents whose affected endpoints were administratively excluded shrink or close silently, and
+  `tls_alerts.resolution_kind` records why an alert closed (`recovered` vs
+  `administrative_retirement` / `monitoring_paused` / `monitoring_disabled`).
+* **No counts that flatter the portfolio.** Retired and paused endpoints are absent from
+  `GET /api/tls/targets`, `evaluateTlsAlerts`, `summaryView` denominators, `tls_daily_summaries`,
+  and the weekly report denominators; both surfaces report them separately
+  (`totals.retired_endpoints`, `totals.paused_endpoints`, `excluded`).
+* **Acknowledgments stay advisory.** `POST /api/admin/tls/acknowledgments` records a note only; it
+  does not stop probes, does not close or suppress an open alert, and does not remove an endpoint
+  from any denominator. The drawer labels it "Advisory acknowledgment — does not change monitoring".
+
+### Recorded decision: `karengpt.site`
+
+`karengpt.site:443` (GitHub Pages project `hmarquardt/karengpt`) was intentionally allowed to
+expire on **2026-12-05** and is permanently retired: `lifecycle_state = 'retired'`,
+`monitoring_eligible = 0`, `eligibility_reason = 'confirmed_retired'`, with the operator reason and
+the retirement decision preserved in `tls_endpoint_lifecycle_events` and in the endpoint notes.
+Its two historical `ENOTFOUND` observations and the `probe-failure-streak` alert remain available
+as history; the alert is closed as an administrative retirement. The GitHub Pages `CNAME` is left
+untouched pending separate operator approval (see [the dangling-domain note](#dangling-github-pages-custom-domain-karengpt)).
+
+### Dangling GitHub Pages custom domain (`karengpt`)
+
+`repos/hmarquardt/karengpt/pages` still reports `cname: "karengpt.site"`, `https_enforced: true`,
+and a `CNAME` file containing `karengpt.site`, while the domain no longer resolves. That is a
+**dangling custom-domain configuration**, not a TLS finding on a live site: the reserved hostname
+points at a domain nobody controls, so whoever registers `karengpt.site` next can serve content on
+it and inherit any residual links or reputation. It is out of scope for this observatory to change
+DNS or GitHub Pages. Recommended, awaiting approval: remove the custom domain (and the `CNAME`
+file) from the repository's Pages settings so the project falls back to
+`hmarquardt.github.io/karengpt`, or register and verify the domain with a GitHub Pages DNS TXT
+record if it is ever revived.
+
+
 
 The observatory dashboard (`src/tls/dashboard.js`) follows [UI-ENGINEERING-STANDARD.md](UI-ENGINEERING-STANDARD.md):
 
 * **Scan schedule single source of truth:** `/api/admin/tls/settings` returns `scan_schedule` (from `tls_settings.scan_schedule` or `DEFAULT_SCAN_SCHEDULE` in `src/tls/policy.ts`, parity-tested against `.github/workflows/tls-observatory.yml` `cron: '23 5 * * *'` = **Daily 05:23 UTC**). The UI contains no hardcoded cron times or workflow names.
 * **Compact 7-column Endpoint Inventory:** Replaced the initial 12-column table (299px avg / 390px max desktop rows with character-by-character CA wrapping and clipped operator instructions) with a fixed-proportion 7-column operational table (uniform **54px** desktop rows, `0px` overflow at `1024px–2560px`), correlated incident banner with one-click filtering, optional `All columns` sticky-hostname technical view, accessible slide-over Endpoint Detail Drawer, and compact mobile cards (`<= 768px`).
+* **Endpoint lifecycle in the drawer (2026-12-05):** *Confirm retirement*, *Temporarily pause monitoring*, and *Reactivate monitoring* with a required operator reason, an explicit consequence confirmation step, distinct visual treatment for acknowledgment (neutral, advisory only) vs paused (amber) vs retired (slate), an inline lifecycle audit trail, and immediate refresh of inventory, summary denominators, and alert displays. Retired/paused endpoints are labelled **Retired**/**Paused** and read **Not monitored** — never as a live TLS outage — and are filterable from the quick-pill row.
 
 Representative **sanitized** before-and-after screenshots (rendered with synthetic `example-portfolio.com` / `operator@example.com` fixtures — no credentials, personal emails, or private infrastructure exposed):
 
@@ -223,7 +309,16 @@ Representative **sanitized** before-and-after screenshots (rendered with synthet
 | Endpoint Inventory — After (`1440×900`, 7 cols, 54px rows) | ![Endpoint Inventory After](images/tls-observatory/after-endpoints-1440.png) |
 | Executive Summary — After (`1440×900`) | ![Executive Summary After](images/tls-observatory/after-overview-1440.png) |
 | Endpoint Detail Drawer — After (`1440×900`) | ![Endpoint Detail Drawer After](images/tls-observatory/after-detail-1440.png) |
+| Endpoint lifecycle controls — monitored (`1440×900`, sanitized fixture) | ![Lifecycle controls active](images/tls-observatory/after-lifecycle-active-1440.png) |
+| Endpoint lifecycle controls — confirmed retirement (`1440×900`, sanitized fixture) | ![Lifecycle controls retired](images/tls-observatory/after-lifecycle-retired-1440.png) |
 | Endpoint Inventory Mobile Cards — After (`390×844`) | ![Endpoint Inventory Mobile After](images/tls-observatory/after-endpoints-390.png) |
+
+Lifecycle verification (2026-12-05) was measured in headless Chromium against sanitized synthetic
+fixtures (24 endpoints, 24 rows, `example-portfolio.com` / `operator@example.com`): document,
+table, and drawer horizontal overflow `0px` at `2560×1440`, `1920×1080`, `1440×900`, `1280×800`,
+`1024×768`, `768×1024`, and `390×844`; uniform **54px** compact desktop rows at `≥ 1024px`;
+intentional stacked cards at `≤ 768px`; retirement confirmation panel, reason validation, and the
+persistent audit trail visually inspected.
 
 ---
 

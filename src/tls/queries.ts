@@ -2,8 +2,9 @@
 
 import { MIGRATION_TIMELINE, daysUntilDate } from './policy';
 import { loadOperationalMilestones } from './alerts';
+import { lifecycleGuidance, lifecycleStateOf } from './lifecycle';
 import { loadActivePolicy, loadThresholds } from './storage';
-import type { EndpointRow, NormalizedCertificate, ProviderIntelRow } from './types';
+import type { EndpointLifecycleEventRow, EndpointLifecycleState, EndpointRow, NormalizedCertificate, ProviderIntelRow } from './types';
 
 interface LatestObsRow {
   id: string;
@@ -79,6 +80,8 @@ export async function summaryView(db: D1Database, now = new Date()) {
 
   const eligible = endpointsRes.results.filter(e => e.monitoring_eligible === 1);
   const excluded = endpointsRes.results.length - eligible.length;
+  const lifecycleCounts: Record<EndpointLifecycleState, number> = { active: 0, paused: 0, retired: 0 };
+  for (const ep of endpointsRes.results) lifecycleCounts[lifecycleStateOf(ep)] += 1;
 
   const validity = { valid: 0, expiring_soon: 0, invalid: 0, unreachable: 0, unverified: 0 };
   const compliance = { compliant: 0, at_risk: 0, noncompliant: 0, insufficient_evidence: 0, not_applicable: excluded };
@@ -168,6 +171,8 @@ export async function summaryView(db: D1Database, now = new Date()) {
       total_active: endpointsRes.results.length,
       monitored_eligible: denom,
       excluded_ineligible: excluded,
+      paused_endpoints: lifecycleCounts.paused,
+      retired_endpoints: lifecycleCounts.retired,
       requiring_attention: attentionCount,
       unverified_or_stale: staleCount,
     },
@@ -244,6 +249,7 @@ export interface EndpointFilters {
   provider?: string;
   policy_status?: string;
   validity_status?: string;
+  monitoring_status?: string;
   ca?: string;
   application?: string;
   search?: string;
@@ -279,7 +285,9 @@ export async function endpointsView(db: D1Database, filters: EndpointFilters = {
     if (obs?.issuing_ca) cas.add(obs.issuing_ca);
     const assessment = obs ? safeJson<{ recommended_action?: string; requires_operator_action?: boolean; future_policy_exposure?: boolean }>(obs.assessment_json, {}) : {};
     const ageHours = obs ? Math.round(((now.getTime() - Date.parse(obs.observed_at)) / 3_600_000) * 10) / 10 : null;
-    const stale = ep.monitoring_eligible === 1 && (ageHours === null || ageHours > thresholds.stale_after_hours);
+    const lifecycle = lifecycleStateOf(ep);
+    const monitored = ep.monitoring_eligible === 1 && ep.active === 1;
+    const stale = monitored && (ageHours === null || ageHours > thresholds.stale_after_hours);
     const daysLeft = obs?.leaf_not_after
       ? Math.round(((Date.parse(obs.leaf_not_after) - now.getTime()) / 86_400_000) * 10) / 10
       : null;
@@ -293,8 +301,17 @@ export async function endpointsView(db: D1Database, filters: EndpointFilters = {
       discovery_source: ep.discovery_source,
       applications,
       proxy_status: ep.proxy_status,
-      monitoring_eligible: ep.monitoring_eligible === 1,
+      monitoring_eligible: monitored,
+      monitored,
       eligibility_reason: ep.eligibility_reason,
+      lifecycle_state: lifecycle,
+      monitoring_status: lifecycle,
+      lifecycle_reason: ep.lifecycle_reason,
+      lifecycle_changed_at: ep.lifecycle_changed_at,
+      lifecycle_changed_by: ep.lifecycle_changed_by,
+      retired: lifecycle === 'retired',
+      paused: lifecycle === 'paused',
+      excluded_from_monitoring: !monitored,
       potentially_retired: ep.eligibility_reason === 'potentially_retired_asset',
       last_verified_at: ep.last_verified_at,
       notes: ep.notes,
@@ -303,9 +320,9 @@ export async function endpointsView(db: D1Database, filters: EndpointFilters = {
       days_until_expiry: daysLeft,
       tls_version: obs?.tls_version ?? null,
       key_exchange_group: obs?.key_exchange_group ?? null,
-      validity_status: ep.monitoring_eligible === 0 ? 'unverified' : (obs?.validity_status ?? 'unverified'),
-      policy_status: ep.monitoring_eligible === 0 ? 'not_applicable' : (obs?.policy_status ?? 'insufficient_evidence'),
-      future_policy_exposure: Boolean(assessment.future_policy_exposure),
+      validity_status: monitored ? (obs?.validity_status ?? 'unverified') : 'unverified',
+      policy_status: monitored ? (obs?.policy_status ?? 'insufficient_evidence') : 'not_applicable',
+      future_policy_exposure: monitored && Boolean(assessment.future_policy_exposure),
       pq_kex_status: obs?.pq_kex_status ?? 'unknown',
       pq_auth_status: obs?.pq_auth_status ?? 'unknown',
       mtc_status: obs?.mtc_status ?? 'unknown',
@@ -313,15 +330,18 @@ export async function endpointsView(db: D1Database, filters: EndpointFilters = {
       probe_location: obs?.probe_location ?? null,
       age_hours: ageHours,
       stale,
-      requires_operator_action: Boolean(assessment.requires_operator_action) || stale,
-      recommended_action: !obs
-        ? (ep.monitoring_eligible === 0 ? 'Monitoring disabled.' : 'No scan recorded yet — run TLS probe.')
-        : (assessment.recommended_action ?? 'No operator action currently required.'),
+      requires_operator_action: monitored && (Boolean(assessment.requires_operator_action) || stale),
+      recommended_action: !monitored
+        ? lifecycleGuidance(lifecycle, ep.eligibility_reason, ep.lifecycle_reason)
+        : !obs
+          ? 'No scan recorded yet — run TLS probe.'
+          : (assessment.recommended_action ?? 'No operator action currently required.'),
       acknowledgments: acksByEp.get(ep.id) ?? [],
     };
   });
 
   if (filters.provider) items = items.filter(i => i.provider === filters.provider);
+  if (filters.monitoring_status) items = items.filter(i => i.lifecycle_state === filters.monitoring_status);
   if (filters.policy_status) items = items.filter(i => i.policy_status === filters.policy_status);
   if (filters.validity_status) items = items.filter(i => i.validity_status === filters.validity_status);
   if (filters.ca) items = items.filter(i => (i.issuing_ca ?? '') === filters.ca);
@@ -363,6 +383,7 @@ export async function endpointsView(db: D1Database, filters: EndpointFilters = {
       providers: [...providers].sort(),
       certificate_authorities: [...cas].sort(),
       applications: [...apps].sort(),
+      monitoring_statuses: ['active', 'paused', 'retired'],
     },
     endpoints: items,
   };
@@ -412,13 +433,15 @@ export async function endpointDetailView(db: D1Database, endpointId: string, now
     .bind(endpointId, endpointId).first<EndpointRow>();
   if (!endpoint) return null;
 
-  const [historyRes, acksRes, alertsRes] = await Promise.all([
+  const [historyRes, acksRes, alertsRes, lifecycleRes] = await Promise.all([
     db.prepare('SELECT * FROM tls_observations WHERE endpoint_id = ? ORDER BY observed_at DESC LIMIT 60')
       .bind(endpoint.id).all<LatestObsRow>(),
     db.prepare('SELECT * FROM tls_acknowledgments WHERE endpoint_id = ? ORDER BY created_at DESC LIMIT 20')
       .bind(endpoint.id).all(),
     db.prepare('SELECT * FROM tls_alerts WHERE endpoint_id = ? ORDER BY last_seen_at DESC LIMIT 20')
       .bind(endpoint.id).all(),
+    db.prepare('SELECT * FROM tls_endpoint_lifecycle_events WHERE endpoint_id = ? ORDER BY created_at DESC LIMIT 25')
+      .bind(endpoint.id).all<EndpointLifecycleEventRow>(),
   ]);
 
   const history = historyRes.results;
@@ -466,9 +489,20 @@ export async function endpointDetailView(db: D1Database, endpointId: string, now
     endpoint: {
       ...endpoint,
       applications: safeJson<string[]>(endpoint.applications_json, []),
-      monitoring_eligible: endpoint.monitoring_eligible === 1,
+      monitoring_eligible: endpoint.monitoring_eligible === 1 && endpoint.active === 1,
+      monitoring_status: lifecycleStateOf(endpoint),
+      lifecycle_state: lifecycleStateOf(endpoint),
+      lifecycle_reason: endpoint.lifecycle_reason,
+      lifecycle_changed_at: endpoint.lifecycle_changed_at,
+      lifecycle_changed_by: endpoint.lifecycle_changed_by,
+      lifecycle_guidance: lifecycleGuidance(
+        lifecycleStateOf(endpoint),
+        endpoint.eligibility_reason,
+        endpoint.lifecycle_reason,
+      ),
       active: endpoint.active === 1,
     },
+    lifecycle_events: lifecycleRes.results,
     latest_observation: latest ? {
       id: latest.id,
       run_id: latest.run_id,
@@ -607,6 +641,7 @@ export async function exportPortfolioCsv(db: D1Database, now = new Date()): Prom
     'leaf_not_after', 'days_until_expiry', 'validity_status', 'policy_status',
     'pq_kex_status', 'pq_auth_status', 'mtc_status', 'tls_version',
     'key_exchange_group', 'last_scan_at', 'stale', 'required_action',
+    'lifecycle_state', 'monitored', 'lifecycle_reason',
   ];
   const lines = [headers.join(',')];
   for (const ep of data.endpoints) {
@@ -616,6 +651,7 @@ export async function exportPortfolioCsv(db: D1Database, now = new Date()): Prom
       ep.validity_status, ep.policy_status, ep.pq_kex_status, ep.pq_auth_status,
       ep.mtc_status, ep.tls_version ?? '', ep.key_exchange_group ?? '',
       ep.last_scan_at ?? '', ep.stale ? 'true' : 'false', ep.recommended_action,
+      ep.lifecycle_state, ep.monitored ? 'true' : 'false', ep.lifecycle_reason ?? '',
     ].map(csvCell).join(','));
   }
   return `${lines.join('\n')}\n`;

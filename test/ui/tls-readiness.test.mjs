@@ -32,7 +32,7 @@ function sampleSummary() {
     policy_version: '2026-12-04.1',
     policy_name: 'Chrome March 2027 Baseline',
     policy_verified_at: '2026-12-04T00:00:00.000Z',
-    totals: { total_active: 44, monitored_eligible: 44, excluded_ineligible: 0, requiring_attention: 27, unverified_or_stale: 0 },
+    totals: { total_active: 45, monitored_eligible: 44, excluded_ineligible: 1, retired_endpoints: 1, paused_endpoints: 0, requiring_attention: 27, unverified_or_stale: 0 },
     validity: { valid: 42, expiring_soon: 0, invalid: 0, unreachable: 2, unverified: 0 },
     compliance: { compliant: 16, at_risk: 0, noncompliant: 26, future_policy_exposure: 26, insufficient_evidence: 2, not_applicable: 0 },
     coverage: {
@@ -76,11 +76,12 @@ function sampleSummary() {
 
 function sampleEndpoints() {
   return {
-    total: 3,
+    total: 4,
     filters_available: {
       providers: ['cloudflare-workers', 'github-pages'],
       certificate_authorities: ['Google Trust Services LLC WE1', 'ISRG YE1'],
       applications: ['<img src=x onerror=alert(1)>', 'Docs Site', 'Retired Site'],
+      monitoring_statuses: ['active', 'paused', 'retired'],
     },
     endpoints: [
       {
@@ -91,6 +92,8 @@ function sampleEndpoints() {
         validity_status: 'valid', policy_status: 'noncompliant', future_policy_exposure: true,
         pq_kex_status: 'verified_hybrid_pq', pq_auth_status: 'classical_only', mtc_status: 'probe_insufficient',
         last_scan_at: '2026-12-04T12:00:00.000Z', stale: false, potentially_retired: false,
+        monitored: true, lifecycle_state: 'active', monitoring_status: 'active', excluded_from_monitoring: false,
+        lifecycle_reason: null, requires_operator_action: true,
         recommended_action: 'Long operator instruction paragraph that must stay out of compact default table rows.',
       },
       {
@@ -101,17 +104,34 @@ function sampleEndpoints() {
         validity_status: 'valid', policy_status: 'compliant', future_policy_exposure: false,
         pq_kex_status: 'verified_hybrid_pq', pq_auth_status: 'classical_only', mtc_status: 'probe_insufficient',
         last_scan_at: '2026-12-04T12:00:00.000Z', stale: false, potentially_retired: false,
+        monitored: true, lifecycle_state: 'active', monitoring_status: 'active', excluded_from_monitoring: false,
+        lifecycle_reason: null, requires_operator_action: false,
         recommended_action: 'No operator action currently required.',
+      },
+      {
+        id: 'offline.example.org:443', hostname: 'offline.example.org', port: 443,
+        provider: 'github-pages', applications: ['Offline Site'],
+        issuing_ca: null, leaf_not_after: null, days_until_expiry: null,
+        tls_version: null, key_exchange_group: null,
+        validity_status: 'unreachable', policy_status: 'insufficient_evidence', future_policy_exposure: false,
+        pq_kex_status: 'unknown', pq_auth_status: 'unknown', mtc_status: 'unknown',
+        last_scan_at: '2026-12-04T12:00:00.000Z', stale: false, potentially_retired: false,
+        monitored: true, lifecycle_state: 'active', monitoring_status: 'active', excluded_from_monitoring: false,
+        lifecycle_reason: null, requires_operator_action: true,
+        recommended_action: 'Unreachable — investigate DNS/TLS reachability.',
       },
       {
         id: 'retired.example.site:443', hostname: 'retired.example.site', port: 443,
         provider: 'github-pages', applications: ['Retired Site'],
         issuing_ca: null, leaf_not_after: null, days_until_expiry: null,
         tls_version: null, key_exchange_group: null,
-        validity_status: 'unreachable', policy_status: 'insufficient_evidence', future_policy_exposure: false,
+        validity_status: 'unverified', policy_status: 'not_applicable', future_policy_exposure: false,
         pq_kex_status: 'unknown', pq_auth_status: 'unknown', mtc_status: 'unknown',
         last_scan_at: '2026-12-04T12:00:00.000Z', stale: false, potentially_retired: true,
-        recommended_action: 'Verify whether asset is retired.',
+        monitored: false, lifecycle_state: 'retired', monitoring_status: 'retired', excluded_from_monitoring: true,
+        lifecycle_reason: 'Domain intentionally expired 2026-12-05; permanently retired.',
+        requires_operator_action: false,
+        recommended_action: 'Retired — confirmed by an operator and excluded from scheduled probes, alerting, and compliance denominators.',
       },
     ],
   };
@@ -185,14 +205,50 @@ function createHarness(overrides = {}) {
   window.fetch = async (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input.url, ORIGIN);
     const path = url.pathname;
-    requests.push({ path, method: init?.method || 'GET' });
+    const method = init?.method || 'GET';
+    requests.push({ path, method, body: init?.body ? JSON.parse(String(init.body)) : null });
     if (overrides[path]) return overrides[path](url, init);
     if (path === '/api/auth/me') return response({ user: { email: 'admin@example.com', is_admin: true } });
     if (path === '/api/admin/tls/summary') return response(sampleSummary());
     if (path === '/api/admin/tls/endpoints') return response(sampleEndpoints());
-    if (path.startsWith('/api/admin/tls/endpoints/')) {
+    if (path.startsWith('/api/admin/tls/endpoints/') && method === 'PATCH') {
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
       return response({
-        endpoint: { id: 'cflab.aismallbizguru.com:443', hostname: 'cflab.aismallbizguru.com', port: 443, provider: 'cloudflare-workers', proxy_status: 'proxied', discovery_source: 'cloudflare-dns', applications: ['CF Lab'] },
+        id: decodeURIComponent(path.split('/').pop()),
+        lifecycle_state: body.monitoring_status || 'active',
+        monitoring_status: body.monitoring_status || 'active',
+        monitoring_eligible: body.monitoring_status === 'active',
+        eligibility_reason: body.monitoring_status === 'retired' ? 'confirmed_retired' : null,
+        changed: true,
+        alerts_resolved: body.monitoring_status === 'retired' ? 1 : 0,
+        recovery_notifications_sent: false,
+        lifecycle_event_id: 'evt-1',
+      });
+    }
+    if (path.startsWith('/api/admin/tls/endpoints/')) {
+      const endpointId = decodeURIComponent(path.split('/').pop());
+      const known = sampleEndpoints().endpoints.find(e => e.id === endpointId);
+      const hostname = endpointId.split(':')[0];
+      const isRetired = known?.lifecycle_state === 'retired';
+      return response({
+        endpoint: {
+          id: endpointId,
+          hostname,
+          port: 443,
+          provider: known?.provider || 'cloudflare-workers',
+          proxy_status: 'proxied',
+          discovery_source: 'cloudflare-dns',
+          applications: ['CF Lab'],
+          monitoring_eligible: !isRetired,
+          monitoring_status: isRetired ? 'retired' : 'active',
+          lifecycle_state: isRetired ? 'retired' : 'active',
+          lifecycle_reason: isRetired ? 'Domain intentionally expired 2026-12-05; permanently retired.' : null,
+          lifecycle_changed_at: isRetired ? '2026-12-05T09:10:00.000Z' : null,
+          lifecycle_changed_by: isRetired ? 'operator@example.com' : null,
+          lifecycle_guidance: isRetired
+            ? 'Retired — confirmed by an operator and excluded from scheduled probes, alerting, and compliance denominators.'
+            : 'Monitored.',
+        },
         latest_observation: {
           observed_at: '2026-12-04T12:00:00.000Z', probe_location: 'github-actions-ubuntu-24.04', probe_version: '1.0.0', policy_version: '2026-12-04.1',
           tls_version: 'TLSv1.3', cipher_suite: 'TLS_AES_256_GCM_SHA384', key_exchange_group: 'X25519MLKEM768',
@@ -201,6 +257,15 @@ function createHarness(overrides = {}) {
           assessment: { future_policy_exposure: true, requires_operator_action: true, recommended_action: 'Monitor WE1 rotation', rules: [], limitations: ['MTC not supported by probe'] },
         },
         presented_chain: [], validated_chain: [], alternate_chains: [], certificate_changes: [], compliance_changes: [], acknowledgments: [],
+        lifecycle_events: isRetired
+          ? [{
+            id: 'evt-1', endpoint_id: endpointId, action: 'retire', previous_lifecycle_state: 'active', new_lifecycle_state: 'retired',
+            previous_monitoring_eligible: 1, new_monitoring_eligible: 0,
+            previous_eligibility_reason: 'potentially_retired_asset', new_eligibility_reason: 'confirmed_retired',
+            reason: 'Domain intentionally expired 2026-12-05; permanently retired.', alerts_resolved: 1,
+            actor_user_id: 'u-1', actor_email: 'operator@example.com', created_at: '2026-12-05T09:10:00.000Z',
+          }]
+          : [],
       });
     }
     if (path === '/api/admin/tls/intel') return response(sampleIntel());
@@ -236,10 +301,12 @@ test('scan schedule metadata stays reconciled with GitHub Actions cron and is no
   assert.equal(dashboardSource.includes('tls-observatory.yml'), false, 'dashboard must read workflow_file from API metadata');
 });
 
-test('0014_tls_observatory.sql is classified additive-safe by the D1 migration gate', () => {
-  const sql = readFileSync(new URL('../../migrations/0014_tls_observatory.sql', import.meta.url), 'utf8');
-  const res = classifyMigration(sql);
-  assert.equal(res.verdict, 'additive-safe');
+test('TLS migrations are classified additive-safe by the D1 migration gate', () => {
+  for (const file of ['0014_tls_observatory.sql', '0015_tls_endpoint_lifecycle.sql']) {
+    const sql = readFileSync(new URL(`../../migrations/${file}`, import.meta.url), 'utf8');
+    const res = classifyMigration(sql);
+    assert.equal(res.verdict, 'additive-safe', `${file} must stay additive-safe (${res.reasons.join('; ')})`);
+  }
 });
 
 test('dashboard renders executive summary with denominators, escapes XSS, uses compact 7-column inventory, and opens/closes detail drawer with Escape', async () => {
@@ -292,7 +359,7 @@ test('endpoint inventory filters, correlated incident filter, reset, and all-col
 
   await waitFor(() => window.document.getElementById('summary-cards').textContent.includes('42 / 44'));
   window.document.getElementById('tabbtn-endpoints').click();
-  await waitFor(() => window.document.querySelectorAll('#endpoints-table tbody tr').length === 3);
+  await waitFor(() => window.document.querySelectorAll('#endpoints-table tbody tr').length === 4);
 
   // Correlated incident banner is rendered and filters table when clicked
   const incBtn = window.document.querySelector('button[data-toggle-incident]');
@@ -301,15 +368,24 @@ test('endpoint inventory filters, correlated incident filter, reset, and all-col
   assert.equal(window.document.querySelectorAll('#endpoints-table tbody tr').length, 1);
   assert.equal(window.document.getElementById('btn-reset-filters').hidden, false);
 
-  // Reset filters restores all 3 endpoints
+  // Reset filters restores all 4 endpoints
   window.document.getElementById('btn-reset-filters').click();
-  assert.equal(window.document.querySelectorAll('#endpoints-table tbody tr').length, 3);
+  assert.equal(window.document.querySelectorAll('#endpoints-table tbody tr').length, 4);
   assert.equal(window.document.getElementById('btn-reset-filters').hidden, true);
 
-  // Quick filter pill: Unreachable
+  // Quick filter pill: Unreachable — only monitored endpoints count as an outage
   window.document.querySelector('button[data-qf="unreachable"]').click();
   assert.equal(window.document.querySelectorAll('#endpoints-table tbody tr').length, 1);
+  assert.ok(window.document.getElementById('endpoints-table').textContent.includes('offline.example.org'));
+  assert.equal(window.document.getElementById('endpoints-table').textContent.includes('retired.example.site'), false,
+    'a retired endpoint must never be counted as an actionable outage');
+
+  // Quick filter pill: Retired / Paused isolate excluded endpoints
+  window.document.querySelector('button[data-qf="retired"]').click();
+  assert.equal(window.document.querySelectorAll('#endpoints-table tbody tr').length, 1);
   assert.ok(window.document.getElementById('endpoints-table').textContent.includes('retired.example.site'));
+  window.document.querySelector('button[data-qf="paused"]').click();
+  assert.equal(window.document.querySelectorAll('#endpoints-table tbody tr').length, 0);
   window.document.querySelector('button[data-qf="all"]').click();
 
   // Optional "All columns" technical view shows 13 columns including PQ Auth & MTC
@@ -346,6 +422,70 @@ test('timeline sparse snapshot, provider intelligence inbox review separation, a
   window.document.getElementById('btn-test-email').click();
   await waitFor(() => window.document.getElementById('notif-msg').textContent.includes('Test email sent to ops@example.com'));
   assert.ok(requests.some(r => r.path === '/api/admin/tls/report/test-email' && r.method === 'POST'));
+  window.close();
+});
+
+test('endpoint drawer manages the monitoring lifecycle with confirmation, reason, and audit trail', async () => {
+  const { window, requests } = createHarness();
+  window.eval(TLS_SCRIPT);
+  await waitFor(() => window.document.getElementById('summary-cards').textContent.includes('42 / 44'));
+
+  // Exclusion note explains retired endpoints are outside every denominator.
+  assert.ok(window.document.getElementById('summary-cards').textContent.includes('Monitoring exclusions'));
+  assert.ok(window.document.getElementById('summary-cards').textContent.includes('1 retired'));
+
+  window.document.getElementById('tabbtn-endpoints').click();
+  await waitFor(() => window.document.querySelectorAll('#endpoints-table tbody tr').length === 4);
+
+  // Retired endpoints are labelled and shown as not monitored, never as an outage.
+  const tableText = window.document.getElementById('endpoints-table').textContent;
+  assert.ok(tableText.includes('Retired'), 'retired endpoint must be labelled');
+  assert.ok(tableText.includes('Not monitored'), 'retired endpoint must not read as a live TLS failure');
+
+  // Acknowledgment is visibly distinct from lifecycle control.
+  window.document.querySelector('#endpoints-table button[data-endpoint="cflab.aismallbizguru.com:443"]').click();
+  await waitFor(() => window.document.getElementById('detail-body').textContent.includes('Monitoring lifecycle'));
+  const activeBody = window.document.getElementById('detail-body').textContent;
+  assert.ok(activeBody.includes('Monitored'));
+  assert.ok(activeBody.includes('Advisory acknowledgment'), 'acknowledgment must be labelled advisory');
+  assert.ok(activeBody.includes('Does not change monitoring'), 'acknowledgment must say it does not change monitoring');
+  assert.equal(window.document.getElementById('detail-body').innerHTML.includes('data-lc-action="active"'), false,
+    'an active endpoint must not offer reactivation');
+
+  // Confirmation is mandatory and the reason is required before any PATCH is sent.
+  const retireBtn = window.document.querySelector('button[data-lc-action="retired"]');
+  assert.ok(retireBtn, 'active endpoint must offer confirmed retirement');
+  retireBtn.click();
+  assert.ok(window.document.getElementById('lc-confirm-host').textContent.includes('Confirm retirement'));
+  assert.ok(window.document.getElementById('lc-confirm-host').textContent.includes('not as a TLS recovery'),
+    'retirement confirmation must explain it is not a TLS recovery');
+  const patchesBefore = requests.filter(r => r.method === 'PATCH').length;
+  window.document.getElementById('lc-confirm-btn').click();
+  assert.equal(requests.filter(r => r.method === 'PATCH').length, patchesBefore, 'missing reason must not send a PATCH');
+  assert.ok(window.document.getElementById('lc-msg').textContent.includes('at least 4 characters'));
+
+  // A confirmed retirement with a reason performs the change and refreshes inventory + summary.
+  const checkpoint = requests.length;
+  window.document.getElementById('lc-reason').value = 'Domain intentionally expired 2026-12-05; permanently retired.';
+  window.document.getElementById('lc-confirm-btn').click();
+  await waitFor(() => requests.slice(checkpoint).some(r => r.method === 'PATCH'));
+  const patch = requests.slice(checkpoint).find(r => r.method === 'PATCH');
+  assert.equal(patch.body.monitoring_status, 'retired');
+  assert.ok(patch.body.reason.length >= 4);
+  await waitFor(() => window.document.getElementById('global-msg').textContent.includes('Monitoring status is now'));
+  assert.ok(requests.slice(checkpoint).some(r => r.path === '/api/admin/tls/summary'), 'summary must refresh immediately');
+  assert.ok(requests.slice(checkpoint).some(r => r.path === '/api/admin/tls/endpoints'), 'inventory must refresh immediately');
+
+  // Opening a retired endpoint offers reactivation and shows persistent audit information.
+  window.document.querySelector('#endpoints-table button[data-endpoint="retired.example.site:443"]').click();
+  await waitFor(() => window.document.getElementById('detail-body').textContent.includes('Retired — excluded'));
+  const retiredBody = window.document.getElementById('detail-body').textContent;
+  assert.ok(retiredBody.includes('Reactivate monitoring'), 'retired endpoint must offer reactivation');
+  assert.equal(window.document.getElementById('detail-body').innerHTML.includes('data-lc-action="retired"'), false,
+    'a retired endpoint must not offer retirement again');
+  assert.ok(retiredBody.includes('Lifecycle audit trail'));
+  assert.ok(retiredBody.includes('operator@example.com'), 'audit trail must show who changed the state');
+  assert.ok(retiredBody.includes('alert(s) closed administratively'), 'audit must record administrative alert closure');
   window.close();
 });
 

@@ -301,17 +301,31 @@ npx wrangler d1 execute cflab --remote --config wrangler.jsonc --command \
 The GitHub Pages `CNAME` is left untouched pending separate operator approval (see
 [the dangling-domain note](#dangling-github-pages-custom-domain-karengpt)).
 
-### Dangling GitHub Pages custom domain (`karengpt`)
+### Dangling GitHub Pages custom domain (`karengpt`) — cleaned up 2026-12-05
 
-`repos/hmarquardt/karengpt/pages` still reports `cname: "karengpt.site"`, `https_enforced: true`,
-and a `CNAME` file containing `karengpt.site`, while the domain no longer resolves. That is a
-**dangling custom-domain configuration**, not a TLS finding on a live site: the reserved hostname
-points at a domain nobody controls, so whoever registers `karengpt.site` next can serve content on
-it and inherit any residual links or reputation. It is out of scope for this observatory to change
-DNS or GitHub Pages. Recommended, awaiting approval: remove the custom domain (and the `CNAME`
-file) from the repository's Pages settings so the project falls back to
-`hmarquardt.github.io/karengpt`, or register and verify the domain with a GitHub Pages DNS TXT
-record if it is ever revived.
+`repos/hmarquardt/karengpt/pages` had reported `cname: "karengpt.site"`, `https_enforced: true`
+and a `CNAME` file containing `karengpt.site` while the domain no longer resolved (NXDOMAIN), and
+`https://hmarquardt.github.io/karengpt` returned `301 → https://karengpt.site`. That was a
+**dangling, unverified custom-domain configuration**: whoever registered `karengpt.site` next could
+point it at GitHub Pages and serve content on it.
+
+With explicit operator authorization the cleanup was performed on 2026-12-05 (commit `f084ba2` on
+`hmarquardt/karengpt`; no history rewrite, application code and assets unchanged):
+
+* the Pages custom domain was removed at the settings level (`cname: null`,
+  `html_url: https://hmarquardt.github.io/karengpt/`);
+* the stale `CNAME` file was deleted from the publishing source (`main`, `/(root)`);
+* the app now declares `<link rel="canonical" href="https://hmarquardt.github.io/karengpt/">`, and
+  the README records that the former domain must not be re-added without registering and verifying
+  it. Every tracked file was inspected: no canonical, Open Graph, manifest, service-worker, or
+  redirect reference to `karengpt.site` existed.
+
+Verified after the Pages rebuild of `f084ba2`: `https://hmarquardt.github.io/karengpt/` returns
+`HTTP 200` serving the application, `https://hmarquardt.github.io/karengpt` returns
+`301 → https://hmarquardt.github.io/karengpt/` (slash normalization only, no expired-domain
+redirect), and `karengpt.site` no longer resolves. The domain was **not** re-registered and no
+other project was touched.
+
 
 
 

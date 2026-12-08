@@ -4,7 +4,7 @@ A small Cloudflare-native backend for static applications that need shared recor
 
 This is a working local MVP, **not a drop-in LabBox replacement**. The source/client evidence and classified differences are in [COMPATIBILITY.md](docs/COMPATIBILITY.md); the parallel migration plan is in [MIGRATION.md](docs/MIGRATION.md).
 
-The independent deployment target is **https://cflab.aismallbizguru.com**, a lasting production-equivalent environment with its own three D1 databases (`cflab`, `cflab-analytics`, `cflab-bitcoin-signals`) and private `cflab-files` R2 bucket. **https://lab.aismallbizguru.com continues serving the existing LabBox unchanged.** Consumers can migrate and validate against CFLab before any future hostname cutover.
+The canonical deployment target is **https://cflab.aismallbizguru.com**, a lasting production-equivalent environment with its own three D1 databases (`cflab`, `cflab-analytics`, `cflab-bitcoin-signals`) and private `cflab-files` R2 bucket. **Observed current routing (verified 2026-12-08):** `https://lab.aismallbizguru.com/*` currently routes to the `cflab` Worker via the existing Cloudflare zone route in `wrangler.jsonc` (matching [CONSOLE.md](docs/CONSOLE.md) and `scripts/verify-production.mjs`); legacy LabBox repositories and routes are left unchanged without modification.
 
 `/` is an authenticated operations console for that deployment: live service
 overview and warnings, a declarative service registry, a read-only D1 workbench with

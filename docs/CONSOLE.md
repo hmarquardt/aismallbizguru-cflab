@@ -12,24 +12,24 @@ Worker already binds, or from the recorded deployment identity. There is no
 universal discovery, no Cloudflare management API credential, and no external
 network call on a dashboard request.
 
-## What exists (verified 2026-10-26)
+## What exists (reconciled 2026-12-08)
 
 Repository configuration and verified production state agree on this inventory;
 the console only reports what is deployed.
 
 | Kind | Resource | Notes |
 | --- | --- | --- |
-| Worker | `cflab` | `cflab.aismallbizguru.com`, `lab.aismallbizguru.com/*`, API, admin pages, console, Signals crons |
+| Worker | `cflab` | `cflab.aismallbizguru.com`, `lab.aismallbizguru.com/*` (observed current routing to `cflab`), API, admin pages, console (`/`), Publishing Operations (`/publishing`), TLS Observatory (`/tls-readiness`), Bitcoin Signals (`/bitcoin-signals`), crons |
 | Worker | `cflab-analytics` | `analytics.aismallbizguru.com`, dashboard assets, collector, sites API, hourly maintenance |
-| D1 | `cflab` (`DB`) | identity, sessions, apps, records, files, project registry, console registry |
+| D1 | `cflab` (`DB`) | identity, sessions, apps, records, files, project registry, console registry, TLS tables, Publishing Operations tables (`0016_publishing.sql`) |
 | D1 | `cflab-analytics` (`ANALYTICS`) | sites, events, daily rollups, job history |
 | D1 | `cflab-bitcoin-signals` (`BTC_SIGNALS`) | observations, evidence, alerts, collection history, backup attestation |
 | R2 | `cflab-files` (`FILES`) | project file objects |
-| Email | `EMAIL` | invitations and optional Signals alerts |
+| Email | `EMAIL` | invitations and optional Signals/TLS alerts |
 | Projects | `analytics-dashboard`, `bitcoin-signals`, `junkstats-dashboard`, `top-hat-ferals`, `wildlife-field-recorder` | all active in production |
-| Analytics sites | 6 active | Hank's Junk Drawer, Top Hat Ferals, Fruiting Forecast, Worth Looking Up, AI Small Business Guru, Turkey Vulture Software |
-| Crons | `7 * * * *`, `41 6 * * *` (primary), `17 * * * *` (analytics) | Signals hourly/daily, Analytics rollup and retention |
-| Workflows | `ci`, `backup`, `restore-drill`, `drift` | backup `37 3 * * *`, drift `23 11 * * *` |
+| Analytics sites | 12 active (expanded from 6 on 2026-10-26) | Managed in `cflab-analytics` D1; visible to authorized administrators in `/analytics` and `/publishing` |
+| Crons | `7 * * * *`, `41 6 * * *` (primary), `17 * * * *` (analytics) | Signals hourly/daily, TLS daily maintenance, opt-in Publishing monitoring (disabled by default), Analytics rollup and retention |
+| Workflows | `ci`, `backup`, `restore-drill`, `drift`, `tls-observatory`, `tls-intel` | backup `37 3 * * *`, drift `23 11 * * *`, TLS scan `23 5 * * *`, TLS intel `29 6 * * *` |
 
 ## Sections
 

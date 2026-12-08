@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:workers';
 import { applyD1Migrations } from 'cloudflare:test';
-import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app';
 import { createSession, requireHumanAdmin } from '../../src/auth/human';
 import { buildWeeklyReport, evaluateTlsAlerts, runTlsDailyMaintenance } from '../../src/tls/alerts';
@@ -70,7 +70,13 @@ async function req(
   );
 }
 
+// Pin wall-clock Date to the fixture baseline (2026-12-04T12:30Z) so tests that
+// ingest 2026-12-04 probe runs do not spuriously trip the 36h stale-monitoring
+// alert rule as calendar time advances.
+const FIXTURE_NOW = new Date('2026-12-04T12:30:00.000Z');
+
 beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: FIXTURE_NOW });
   sentEmails = [];
   // Clean dynamic TLS run/alert tables while keeping seeded inventory/policies/intel intact.
   await rawBindings.DB.batch([
@@ -85,6 +91,10 @@ beforeEach(async () => {
     rawBindings.DB.prepare('DELETE FROM tls_certificates'),
     rawBindings.DB.prepare("UPDATE tls_settings SET value_json = '{\"enabled\":false,\"email_to\":\"\",\"weekly_digest_day_utc\":1,\"weekly_digest_hour_utc\":7,\"immediate_alerts\":true,\"recovery_alerts\":true}' WHERE key = 'notifications'"),
   ]);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe('TLS Observatory API, persistence, auth, alerting, and recovery', () => {
@@ -468,6 +478,7 @@ describe('TLS Observatory API, persistence, auth, alerting, and recovery', () =>
   });
 
   it('accumulates multi-day historical summaries and detects/recovers stale probe monitoring', async () => {
+    vi.setSystemTime(new Date('2026-12-07T06:00:00.000Z'));
     const admin = await seedUser(true);
     const { evaluateTlsAlerts } = await import('../../src/tls/alerts');
     const { summaryView } = await import('../../src/tls/queries');

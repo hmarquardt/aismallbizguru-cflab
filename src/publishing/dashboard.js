@@ -549,7 +549,7 @@ export const PUBLISHING_SCRIPT = `(function(){
         + '<div><div class="kv-k">Status</div><div class="kv-v">' + esc(r.status) + ' (' + esc(r.trigger) + ')</div></div>'
         + '<div><div class="kv-k">Started</div><div class="kv-v num">' + esc(shortDateTime(r.started_at)) + '</div></div>'
         + '<div><div class="kv-k">Probed</div><div class="kv-v num">' + esc(r.targets_probed) + ' / ' + esc(r.targets_total) + '</div></div>'
-        + '<div><div class="kv-k">Outcomes</div><div class="kv-v num">' + esc(r.targets_healthy) + ' ok · ' + esc(r.targets_stale) + ' stale · ' + esc(r.targets_failed) + ' fail · ' + esc(r.targets_unknown) + ' unk</div></div>'
+        + '<div><div class="kv-k">Outcomes</div><div class="kv-v num">' + esc(r.targets_healthy) + ' ok · ' + esc(r.targets_stale) + ' stale · ' + esc(r.targets_failed) + ' fail · ' + esc(r.targets_unknown) + ' unk · ' + esc(r.targets_not_applicable) + ' N/A</div></div>'
         + '</div>';
     } else {
       html += '<p class="muted">No monitoring run recorded yet. Click “Run read-only check” to probe declared public endpoints.</p>';
@@ -819,9 +819,9 @@ export const PUBLISHING_SCRIPT = `(function(){
 
     html += '<div class="panel"><div class="panel-head"><div><h2>Recent monitoring runs</h2><p>Timestamped execution log</p></div></div>';
     if (runsData.runs.length) {
-      html += '<div class="table-wrap"><table class="table" style="table-layout:auto"><thead><tr><th scope="col">Started</th><th scope="col">Trigger</th><th scope="col">Status</th><th scope="col">Probed</th><th scope="col">Healthy</th><th scope="col">Stale</th><th scope="col">Failed</th><th scope="col">Unknown</th></tr></thead><tbody>';
+      html += '<div class="table-wrap"><table class="table" style="table-layout:auto"><thead><tr><th scope="col">Started</th><th scope="col">Trigger</th><th scope="col">Status</th><th scope="col">Probed</th><th scope="col">Healthy</th><th scope="col">Stale</th><th scope="col">Failed</th><th scope="col">Unknown</th><th scope="col">N/A</th></tr></thead><tbody>';
       runsData.runs.forEach(function(r) {
-        html += '<tr><td class="num">' + esc(shortDateTime(r.started_at)) + '</td><td>' + esc(r.trigger) + '</td><td>' + esc(r.status) + '</td><td class="num">' + esc(r.targets_probed) + '/' + esc(r.targets_total) + '</td><td class="num">' + esc(r.targets_healthy) + '</td><td class="num">' + esc(r.targets_stale) + '</td><td class="num">' + esc(r.targets_failed) + '</td><td class="num">' + esc(r.targets_unknown) + '</td></tr>';
+        html += '<tr><td class="num">' + esc(shortDateTime(r.started_at)) + '</td><td>' + esc(r.trigger) + '</td><td>' + esc(r.status) + '</td><td class="num">' + esc(r.targets_probed) + '/' + esc(r.targets_total) + '</td><td class="num">' + esc(r.targets_healthy) + '</td><td class="num">' + esc(r.targets_stale) + '</td><td class="num">' + esc(r.targets_failed) + '</td><td class="num">' + esc(r.targets_unknown) + '</td><td class="num">' + esc(r.targets_not_applicable) + '</td></tr>';
       });
       html += '</tbody></table></div>';
     } else {
@@ -944,7 +944,7 @@ export const PUBLISHING_SCRIPT = `(function(){
         method: 'POST',
         body: destId ? { destination_id: destId } : {}
       });
-      setMsg('Read-only check finished (' + res.run.status + '): ' + res.run.targets_healthy + ' healthy, ' + res.run.targets_stale + ' stale, ' + res.run.targets_failed + ' failed, ' + res.run.targets_unknown + ' unknown.', 'ok');
+      setMsg('Read-only check finished (' + res.run.status + '): ' + res.run.targets_healthy + ' healthy, ' + res.run.targets_stale + ' stale, ' + res.run.targets_failed + ' failed, ' + res.run.targets_unknown + ' unknown, ' + res.run.targets_not_applicable + ' not applicable (' + res.run.targets_probed + '/' + res.run.targets_total + ' probed).', 'ok');
       await loadOverview();
       if (state.destinations) await loadDestinations();
       if (state.runs) await loadMonitoring();

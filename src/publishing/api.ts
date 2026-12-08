@@ -25,6 +25,9 @@ const SHA256_RE = /^[a-f0-9]{64}$/i;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const COMMIT_RE = /^(?:[a-f0-9]{7,40}|local)$/;
 
+export const PUBLISHING_SNAPSHOT_MAX_BYTES = 256 * 1024;
+const SNAPSHOT_SIZE_LIMIT_MESSAGE = 'Publishing registry snapshot exceeds the 256 KiB request body limit. Minify the JSON or remove non-registry data before retrying.';
+
 export const publishingAdminRoutes = new Hono<ContextEnv>();
 
 publishingAdminRoutes.get('/overview', async c => {
@@ -76,7 +79,10 @@ publishingAdminRoutes.get('/snapshots', async c => {
 
 publishingAdminRoutes.post('/snapshot', async c => {
   const user = c.get('user')!;
-  const body = await jsonBody(c.req.raw);
+  const body = await jsonBody(c.req.raw, {
+    maxBytes: PUBLISHING_SNAPSHOT_MAX_BYTES,
+    limitMessage: SNAPSHOT_SIZE_LIMIT_MESSAGE,
+  });
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new ApiError(400, 'invalid_body', 'JSON object body required');
   }

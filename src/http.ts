@@ -37,7 +37,13 @@ export function strings(value: unknown, max = 32): string[] {
   if (!Array.isArray(value) || value.length > max) invalid('Invalid list');
   return [...new Set(value.map(v => string(v, 'list item', 256)))];
 }
-export async function readLimited(stream: ReadableStream<Uint8Array> | null, max: number): Promise<Uint8Array> {
+export const DEFAULT_JSON_BODY_MAX_BYTES = 64 * 1024;
+
+export async function readLimited(
+  stream: ReadableStream<Uint8Array> | null,
+  max: number,
+  limitMessage = 'Body exceeds size limit',
+): Promise<Uint8Array> {
   if (!stream) return new Uint8Array();
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
@@ -47,7 +53,7 @@ export async function readLimited(stream: ReadableStream<Uint8Array> | null, max
       const { value, done } = await reader.read();
       if (done) break;
       length += value.byteLength;
-      if (length > max) { await reader.cancel(); throw new ApiError(413, 'body_too_large', 'Body exceeds size limit'); }
+      if (length > max) { await reader.cancel(); throw new ApiError(413, 'body_too_large', limitMessage); }
       chunks.push(value);
     }
   } finally { reader.releaseLock(); }
@@ -56,11 +62,18 @@ export async function readLimited(stream: ReadableStream<Uint8Array> | null, max
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   return bytes;
 }
-export async function jsonBody(request: Request): Promise<Record<string, unknown>> {
+export async function jsonBody(
+  request: Request,
+  options: { maxBytes?: number; limitMessage?: string } = {},
+): Promise<Record<string, unknown>> {
   if (request.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
     throw new ApiError(415, 'unsupported_media_type', 'Expected application/json');
   }
-  const bytes = await readLimited(request.body, 64 * 1024);
+  const maxBytes = options.maxBytes ?? DEFAULT_JSON_BODY_MAX_BYTES;
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
+    throw new RangeError('maxBytes must be a positive integer');
+  }
+  const bytes = await readLimited(request.body, maxBytes, options.limitMessage);
   let value: unknown;
   try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes)); }
   catch { invalid('Malformed JSON'); }

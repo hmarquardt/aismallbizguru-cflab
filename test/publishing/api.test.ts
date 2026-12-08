@@ -628,4 +628,184 @@ describe('Phase 4 read-only operational monitoring: allowlist, SSRF, timeouts, s
     expect(essays.latest_editorial_title).toBe('Latest Essay');
     expect(essays.latest_deployment_revision).toBe('1111111111111111111111111111111111111111');
   });
+
+  it('ingests a synthetic 47-destination registry (> 100 KiB), supports idempotent reimport, and preserves size/auth boundaries', async () => {
+    // Build a realistic 47-destination schema-v2 registry whose request envelope
+    // exceeds 100 KiB (well above the 64 KiB default) while staying under 256 KiB.
+    const destinations: RegistryDestination[] = [];
+    for (let i = 1; i <= 47; i += 1) {
+      const slug = `synthetic-dest-${String(i).padStart(2, '0')}`;
+      destinations.push(makeDestination({
+        id: slug,
+        name: `Synthetic Publishing Destination ${i}`,
+        parent_brand: i % 3 === 0 ? 'North Studio' : i % 3 === 1 ? 'Example Studio' : 'Field Research',
+        purpose: `Synthetic destination ${i} representing a reconciled property with detailed operational scope, ownership notes, and archive boundaries for regression testing.`,
+        routing_guidance: `Route ${slug} work here when the deliverable matches synthetic track ${i}; keep editorial drafts, validation artifacts, and manual approval gates inside the authoritative repository rather than delegating publishing authority to CFLab.`,
+        authoring_workflow: `Author content in content/${slug}/, run local build and schema validation commands, open a pull request for owner review, verify preview output, and release only through the repository's documented deployment workflow.`,
+        validation_commands: [
+          `npm run validate -- --target ${slug}`,
+          `npm run test -- --suite ${slug}`,
+          `node scripts/check-output.mjs --destination ${slug}`,
+        ],
+        content_source_paths: [
+          `content/${slug}/posts/<slug>.md`,
+          `content/${slug}/manifests/index.json`,
+          `templates/${slug}/layout.html`,
+        ],
+        documentation_refs: [
+          {
+            title: `${slug} publishing contract`,
+            url: `https://github.com/example-org/${slug}/blob/main/docs/publishing.md`,
+            repo_path: 'docs/publishing.md',
+          },
+          {
+            title: `${slug} deployment runbook`,
+            url: `https://github.com/example-org/${slug}/blob/main/docs/deployment.md`,
+            repo_path: 'docs/deployment.md',
+          },
+        ],
+        evidence: {
+          status: 'verified',
+          sources: ['repo_docs', 'live_http', 'cloudflare_api'],
+          notes: `Synthetic verification note for ${slug}: confirmed canonical origin, workflow configuration, and read-only endpoint inventory without storing volatile runtime timestamps.`,
+        },
+        tags: ['synthetic', `track-${i % 5}`, 'regression-47'],
+      }));
+    }
+
+    const largeDoc: RegistryDocument = {
+      schema_version: 2,
+      schema_ref: 'schemas/publishing-registry.schema.json',
+      registry_revision: '2026-12-08',
+      owner: 'Example Operator',
+      scope: 'Synthetic 47-destination publishing registry exceeding 100 KiB for size-limit regression coverage.',
+      policy: {
+        coordination_not_replacement: true,
+        automatic_social_posting: false,
+        registry_grants_publish_authority: false,
+      },
+      destinations,
+    };
+
+    const largeDigest = await computeRegistryDigest(largeDoc);
+    const envelope = {
+      source_repo: 'example-org/private-registry',
+      source_branch: 'main',
+      source_commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      expected_sha256: largeDigest,
+      document: largeDoc,
+    };
+    const envelopeBytes = new TextEncoder().encode(JSON.stringify(envelope)).byteLength;
+    expect(envelopeBytes).toBeGreaterThan(100 * 1024);
+    expect(envelopeBytes).toBeLessThan(256 * 1024);
+
+    // 1. Unauthorized requests with > 100 KiB payload remain rejected before ingestion
+    const anonLarge = await req('/api/admin/publishing/snapshot', { method: 'POST', body: envelope });
+    expect(anonLarge.status).toBe(401);
+    const machineLarge = await req('/api/admin/publishing/snapshot', {
+      method: 'POST',
+      token: 'cfl_fake_machine_token_1234567890',
+      body: envelope,
+    });
+    expect(machineLarge.status).toBe(401);
+    const memberLarge = await req('/api/admin/publishing/snapshot', {
+      method: 'POST',
+      token: memberToken,
+      body: envelope,
+    });
+    expect(memberLarge.status).toBe(403);
+
+    // 2. Secret-like field inside a > 64 KiB snapshot is still rejected
+    const largeWithSecret = JSON.parse(JSON.stringify(largeDoc));
+    largeWithSecret.destinations[46].api_token = 'should-be-rejected';
+    const secretRes = await req('/api/admin/publishing/snapshot', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        source_repo: 'example-org/private-registry',
+        source_branch: 'main',
+        source_commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        document: largeWithSecret,
+      },
+    });
+    expect(secretRes.status).toBe(400);
+
+    // 3. Valid 47-destination > 100 KiB snapshot ingests cleanly (HTTP 201)
+    const first = await req('/api/admin/publishing/snapshot', {
+      method: 'POST',
+      token: adminToken,
+      body: envelope,
+    });
+    expect(first.status).toBe(201);
+    const firstBody = await first.json() as {
+      snapshot: { id: string; destination_count: number; content_sha256: string };
+      deduplicated: boolean;
+    };
+    expect(firstBody.deduplicated).toBe(false);
+    expect(firstBody.snapshot.destination_count).toBe(47);
+    expect(firstBody.snapshot.content_sha256).toBe(largeDigest);
+
+    // Verify all 47 destinations are active and queryable
+    const ov = await (await req('/api/admin/publishing/overview', { token: adminToken })).json() as {
+      totals: { total_destinations: number };
+      active_snapshot: { content_sha256: string; destination_count: number };
+    };
+    expect(ov.totals.total_destinations).toBe(47);
+    expect(ov.active_snapshot.content_sha256).toBe(largeDigest);
+    expect(ov.active_snapshot.destination_count).toBe(47);
+
+    // 4. Idempotent reimport of the same > 100 KiB snapshot returns HTTP 200 deduplicated
+    const second = await req('/api/admin/publishing/snapshot', {
+      method: 'POST',
+      token: adminToken,
+      body: envelope,
+    });
+    expect(second.status).toBe(200);
+    const secondBody = await second.json() as {
+      snapshot: { id: string; destination_count: number; content_sha256: string };
+      deduplicated: boolean;
+    };
+    expect(secondBody.deduplicated).toBe(true);
+    expect(secondBody.snapshot.id).toBe(firstBody.snapshot.id);
+    expect(secondBody.snapshot.destination_count).toBe(47);
+
+    // 5. Snapshots exceeding 256 KiB are rejected with 413 and an actionable message
+    const oversizedPadding = 'x'.repeat(260 * 1024);
+    const tooLarge = await req('/api/admin/publishing/snapshot', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        source_repo: 'example-org/private-registry',
+        source_branch: 'main',
+        source_commit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        document: { padding: oversizedPadding },
+      },
+    });
+    expect(tooLarge.status).toBe(413);
+    const tooLargeBody = await tooLarge.json() as { error: { code: string; message: string } };
+    expect(tooLargeBody.error.code).toBe('body_too_large');
+    expect(tooLargeBody.error.message).toContain('256 KiB');
+
+    // 6. Unrelated endpoints retain the existing 64 KiB default body limit
+    const eightyKiB = { padding: 'z'.repeat(80 * 1024) };
+    const settingsLarge = await req('/api/admin/publishing/settings', {
+      method: 'PATCH',
+      token: adminToken,
+      body: eightyKiB,
+    });
+    expect(settingsLarge.status).toBe(413);
+    const settingsLargeBody = await settingsLarge.json() as { error: { code: string; message: string } };
+    expect(settingsLargeBody.error.code).toBe('body_too_large');
+    expect(settingsLargeBody.error.message).toBe('Body exceeds size limit');
+
+    const appsLarge = await req('/api/admin/apps', {
+      method: 'POST',
+      token: adminToken,
+      body: { name: 'Oversized App', slug: 'oversized-app', padding: 'z'.repeat(80 * 1024) },
+    });
+    expect(appsLarge.status).toBe(413);
+    const appsLargeBody = await appsLarge.json() as { error: { code: string; message: string } };
+    expect(appsLargeBody.error.code).toBe('body_too_large');
+    expect(appsLargeBody.error.message).toBe('Body exceeds size limit');
+  });
 });

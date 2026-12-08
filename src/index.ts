@@ -3,6 +3,7 @@ import { requireHumanAdmin } from './auth/human';
 import type { Bindings } from './types';
 import { jobForCron, runCollectionJob } from './bitcoin-signals/collector';
 import { runTlsDailyMaintenance } from './tls/alerts';
+import { runPublishingDailyMaintenance } from './publishing/monitor';
 
 // Production administration is a normal human session with is_admin; there is no
 // development bypass and no Cloudflare Access dependency in this entrypoint.
@@ -42,6 +43,19 @@ export default {
         })
         .catch(() => {
           console.error(JSON.stringify({ event: 'tls_observatory_daily_failed' }));
+        }));
+      ctx.waitUntil(runPublishingDailyMaintenance(env.DB)
+        .then(result => {
+          console.log(JSON.stringify({
+            event: 'publishing_monitor_daily',
+            skipped: result.skipped,
+            reason: result.reason ?? null,
+            status: result.run?.status ?? null,
+            probed: result.run?.targets_probed ?? 0,
+          }));
+        })
+        .catch(() => {
+          console.error(JSON.stringify({ event: 'publishing_monitor_daily_failed' }));
         }));
     }
   },

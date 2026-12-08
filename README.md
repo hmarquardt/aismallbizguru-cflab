@@ -53,6 +53,10 @@ in [BITCOIN-SIGNALS.md](docs/BITCOIN-SIGNALS.md).
 
 Normalized TLS inspections are performed externally by the zero-dependency Node.js probe (`scripts/tls/probe.mjs`, scheduled via `.github/workflows/tls-observatory.yml`) and ingested idempotently into additive `tls_*` tables in the primary `cflab` D1 database. See [TLS-OBSERVATORY.md](docs/TLS-OBSERVATORY.md) for the discovery report, verified policy research, ADR, initial baseline, cost estimate, deployment/rollback plan, and operator runbook.
 
+## Publishing Operations Console
+
+`/publishing` is an authenticated administrative console inside the primary Worker providing a unified destination inventory, *"Where should I publish this?"* routing reference, versioned registry snapshot provenance (`migrations/0016_publishing.sql`, additive `pub_*` tables), and bounded, SSRF-safe read-only monitoring against allowlisted public feeds, sitemaps, version/health endpoints, and publication manifests. Private registry records are never committed to this public repository; reviewed snapshots are ingested via `POST /api/admin/publishing/snapshot` or `scripts/publishing/sync-snapshot.mjs`. Notification delivery and daily cron monitoring default to OFF. See [PUBLISHING-CONSOLE.md](docs/PUBLISHING-CONSOLE.md).
+
 ## Local development
 
 Prerequisites: Node.js 22.12+ (Node 24 LTS recommended), npm, and a platform supported by Wrangler/workerd. Local development and tests do not require a Cloudflare account. Proxy calls require internet access.

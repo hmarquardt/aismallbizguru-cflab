@@ -379,6 +379,7 @@ const TLS_BODY = `
     <nav class="nav" aria-label="Primary">
       <span class="nav-user" id="who">Checking session…</span>
       <a href="/">Operations</a>
+      <a href="/publishing">Publishing</a>
       <a href="/tls-readiness" class="active" aria-current="page">TLS Readiness</a>
       <a href="/bitcoin-signals">Bitcoin Signals</a>
       <a href="/admin/users">Users</a>

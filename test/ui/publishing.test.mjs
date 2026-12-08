@@ -573,3 +573,72 @@ test('CLI sync-snapshot.mjs ingests > 100 KiB 47-destination snapshot idempotent
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('monitoring runs table, overview outcomes, and run completion toast expose targets_not_applicable and reconcile to total', async () => {
+  const sampleRun = {
+    id: 'run-47',
+    trigger: 'manual',
+    started_at: '2026-12-08T14:51:00.000Z',
+    finished_at: '2026-12-08T14:51:09.000Z',
+    status: 'partial',
+    targets_total: 47,
+    targets_probed: 24,
+    targets_healthy: 17,
+    targets_stale: 0,
+    targets_failed: 4,
+    targets_unknown: 12,
+    targets_not_applicable: 14,
+    triggered_by: 'operator@example.test',
+    notes: 'Full allowlisted portfolio run',
+  };
+  assert.equal(
+    sampleRun.targets_healthy
+      + sampleRun.targets_stale
+      + sampleRun.targets_failed
+      + sampleRun.targets_unknown
+      + sampleRun.targets_not_applicable,
+    sampleRun.targets_total,
+  );
+
+  const overviewWithRun = { ...sampleOverview(), last_run: sampleRun, recent_runs: [sampleRun] };
+  const { window } = mount(async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith('/api/admin/publishing/overview')) return jsonResp(overviewWithRun);
+    if (u.startsWith('/api/admin/publishing/runs')) return jsonResp({ runs: [sampleRun] });
+    if (u.startsWith('/api/admin/publishing/snapshots')) return jsonResp({ snapshots: [overviewWithRun.active_snapshot] });
+    if (u.startsWith('/api/admin/publishing/monitor/run') && init.method === 'POST') {
+      return jsonResp({ run: sampleRun, observations_recorded: 47 });
+    }
+    return jsonResp(sampleDestinations());
+  });
+
+  await new Promise(r => setTimeout(r, 30));
+
+  // Overview card includes N/A count so all 47 destinations reconcile visibly
+  const ovText = window.document.getElementById('overview-body').textContent;
+  assert.match(ovText, /17 ok · 0 stale · 4 fail · 12 unk · 14 N\/A/);
+
+  // Monitoring tab recent runs table includes N/A header and reconciling row counts
+  window.document.getElementById('tabbtn-monitoring').click();
+  await new Promise(r => setTimeout(r, 30));
+  const monitoringBody = window.document.getElementById('monitoring-body');
+  const headers = [...monitoringBody.querySelectorAll('table thead th')].map(th => th.textContent.trim());
+  assert.ok(headers.includes('N/A'), `expected N/A column in headers: ${JSON.stringify(headers)}`);
+  const firstRowCells = [...monitoringBody.querySelectorAll('table tbody tr:first-child td')].map(td => td.textContent.trim());
+  assert.equal(firstRowCells[3], '24/47');
+  assert.equal(firstRowCells[4], '17');
+  assert.equal(firstRowCells[5], '0');
+  assert.equal(firstRowCells[6], '4');
+  assert.equal(firstRowCells[7], '12');
+  assert.equal(firstRowCells[8], '14');
+  const rowSum = Number(firstRowCells[4]) + Number(firstRowCells[5]) + Number(firstRowCells[6]) + Number(firstRowCells[7]) + Number(firstRowCells[8]);
+  assert.equal(rowSum, 47);
+
+  // Manual run completion message includes targets_not_applicable and probed/total
+  window.document.getElementById('btn-run-monitor').click();
+  await new Promise(r => setTimeout(r, 40));
+  const toast = window.document.getElementById('global-msg').textContent;
+  assert.match(toast, /17 healthy, 0 stale, 4 failed, 12 unknown, 14 not applicable \(24\/47 probed\)/);
+
+  window.close();
+});

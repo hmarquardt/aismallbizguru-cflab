@@ -17,6 +17,8 @@ import { consoleRoutes } from './routes/console';
 import { consolePage } from './console/page';
 import { tlsAdminRoutes, tlsProbeRoutes } from './tls/api';
 import { tlsReadinessPage } from './tls/dashboard';
+import { publishingAdminRoutes } from './publishing/api';
+import { publishingPage } from './publishing/dashboard';
 import { deploymentIdentity } from './shared/revision';
 
 const methods = ['GET', 'POST', 'PATCH', 'DELETE'];
@@ -70,6 +72,10 @@ export function createApp(adminAuth: MiddlewareHandler<ContextEnv>) {
   app.route('/api/admin/tls', tlsAdminRoutes);
   app.route('/api/tls', tlsProbeRoutes);
   app.get('/tls-readiness', () => html(tlsReadinessPage()));
+  // Publishing Operations Console: administrator-only API under /api/admin/publishing
+  // (protected by requireHumanAdmin) and empty-shell HTML page at /publishing.
+  app.route('/api/admin/publishing', publishingAdminRoutes);
+  app.get('/publishing', () => html(publishingPage()));
   // Bitcoin Signals: identity and permissions are checked against the primary
   // database inside the route; all project data comes from the BTC_SIGNALS
   // binding. The page itself is an empty shell with no data.

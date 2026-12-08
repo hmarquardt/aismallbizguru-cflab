@@ -1,9 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFile as execFileCb } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { Window } from 'happy-dom';
 import { PUBLISHING_SCRIPT, publishingPage } from '../../src/publishing/dashboard.js';
 import { classifyMigration } from '../../scripts/ci/migration-gate.mjs';
+
+const execFile = promisify(execFileCb);
 
 const ORIGIN = 'http://localhost:8799';
 const UI_SOURCE = readFileSync(new URL('../../src/ui.ts', import.meta.url), 'utf8');
@@ -319,4 +328,248 @@ test('renders overview with honest unknown states, escapes XSS in destinations, 
   assert.match(window.document.getElementById('routing-body').textContent, /never publishes automatically/);
 
   window.close();
+});
+
+function buildLargeSyntheticRegistry(count = 47) {
+  const destinations = [];
+  for (let i = 1; i <= count; i += 1) {
+    const slug = `ui-synthetic-${String(i).padStart(2, '0')}`;
+    destinations.push({
+      id: slug,
+      name: `Synthetic Destination ${i}`,
+      parent_brand: 'Example Studio',
+      category: 'editorial_publication',
+      lifecycle_status: 'active',
+      classification: 'Active editorial publication',
+      visibility: 'public',
+      canonical_url: `https://${slug}.example-portfolio.test/`,
+      alternate_urls: [],
+      repository: { full_name: `example-org/${slug}`, default_branch: 'main', visibility: 'public' },
+      content_source_paths: [`content/${slug}/<slug>.md`, `templates/${slug}/page.html`],
+      purpose: `Synthetic destination ${i} for browser and CLI large-snapshot (> 100 KiB) ingestion testing.`,
+      routing_guidance: `Publish synthetic track ${i} posts in example-org/${slug} through the repository's reviewed workflow and never bypass deployment gates.`,
+      authoring_workflow: `Author Markdown in content/${slug}/, run local tests and validation checks, open a pull request, and deploy only after approval.`,
+      validation_commands: [`npm test -- --target ${slug}`, `npm run check -- --dest ${slug}`],
+      publishing_mechanism: 'Static generator deployed via gated workflow',
+      deployment_workflow: { platform: 'cloudflare_workers', workflow_path: '.github/workflows/site.yml', gate: 'Manual production gate', target: slug },
+      approval_requirements: 'Owner editorial approval',
+      publishing_cadence: { mode: 'on_demand', schedule: null, expected_interval_hours: null, stale_after_hours: null, notes: 'On-demand cadence for synthetic destination.' },
+      editorial_preparation_cadence: { mode: 'on_demand', schedule: null, timezone: null, notes: null },
+      endpoints: {
+        feeds: [`https://${slug}.example-portfolio.test/feed.xml`],
+        sitemaps: [`https://${slug}.example-portfolio.test/sitemap.xml`],
+        version: `https://${slug}.example-portfolio.test/version.json`,
+        health: null,
+        manifests: [],
+      },
+      social_distribution_targets: [],
+      analytics: { provider: 'cflab', site_id: 'as_Example1234', site_slug: slug, status: 'registered' },
+      documentation_refs: [{ title: `${slug} contract`, url: `https://github.com/example-org/${slug}/blob/main/README.md`, repo_path: 'README.md' }],
+      evidence: { status: 'verified', sources: ['repo_docs', 'live_http'], notes: `Synthetic verification note for ${slug}.` },
+      tags: ['synthetic', 'large-snapshot'],
+    });
+  }
+  return {
+    schema_version: 2,
+    schema_ref: 'schemas/publishing-registry.schema.json',
+    registry_revision: '2026-12-08',
+    owner: 'Example Operator',
+    scope: 'Synthetic 47-destination registry fixture (> 100 KiB) for browser & CLI regression tests.',
+    policy: {
+      coordination_not_replacement: true,
+      automatic_social_posting: false,
+      registry_grants_publish_authority: false,
+    },
+    destinations,
+  };
+}
+
+test('browser snapshot form submits > 100 KiB 47-destination JSON and surfaces actionable 413 errors', async () => {
+  const largeDoc = buildLargeSyntheticRegistry(47);
+  const prettyJson = JSON.stringify(largeDoc, null, 2);
+  assert.ok(Buffer.byteLength(prettyJson, 'utf8') > 110 * 1024);
+
+  const capturedPosts = [];
+  let rejectOversized = false;
+
+  const { window } = mount(async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith('/api/admin/publishing/snapshot') && init.method === 'POST') {
+      const bodyStr = String(init.body || '');
+      capturedPosts.push({ headers: init.headers, byteLength: Buffer.byteLength(bodyStr, 'utf8'), parsed: JSON.parse(bodyStr) });
+      if (rejectOversized) {
+        return jsonResp({
+          error: {
+            code: 'body_too_large',
+            message: 'Publishing registry snapshot exceeds the 256 KiB request body limit. Minify the JSON or remove non-registry data before retrying.',
+          },
+        }, 413);
+      }
+      return jsonResp({
+        snapshot: {
+          id: 'snap-47',
+          destination_count: 47,
+          content_sha256: 'b'.repeat(64),
+        },
+        deduplicated: false,
+      }, 201);
+    }
+    if (u.startsWith('/api/admin/publishing/overview')) return jsonResp(sampleOverview());
+    if (u.startsWith('/api/admin/publishing/destinations')) return jsonResp(sampleDestinations());
+    return jsonResp({ runs: [], snapshots: [] });
+  });
+
+  await new Promise(r => setTimeout(r, 30));
+  window.document.getElementById('tabbtn-monitoring').click();
+  await new Promise(r => setTimeout(r, 30));
+
+  window.document.getElementById('s-repo').value = 'example-org/private-registry';
+  window.document.getElementById('s-branch').value = 'main';
+  window.document.getElementById('s-commit').value = '0aa204b5794f8cad9a746f180a3a6636386d77df';
+  window.document.getElementById('s-json').value = prettyJson;
+
+  const form = window.document.getElementById('snap-form');
+  form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  await new Promise(r => setTimeout(r, 40));
+
+  assert.equal(capturedPosts.length, 1);
+  assert.ok(capturedPosts[0].byteLength > 95 * 1024, `expected serialized browser POST > 95 KiB, got ${capturedPosts[0].byteLength}`);
+  assert.ok(capturedPosts[0].byteLength < 256 * 1024);
+  assert.equal(capturedPosts[0].parsed.document.destinations.length, 47);
+  assert.equal(capturedPosts[0].headers.Authorization, 'Bearer cflu_test_session');
+
+  // Verify 413 error surfaces the actionable 256 KiB message in the browser form
+  rejectOversized = true;
+  window.document.getElementById('s-repo').value = 'example-org/private-registry';
+  window.document.getElementById('s-branch').value = 'main';
+  window.document.getElementById('s-commit').value = '0aa204b5794f8cad9a746f180a3a6636386d77df';
+  window.document.getElementById('s-json').value = prettyJson;
+  window.document.getElementById('snap-form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  await new Promise(r => setTimeout(r, 40));
+  const errMsg = window.document.getElementById('snap-msg');
+  assert.match(errMsg.className, /msg-error/);
+  assert.match(errMsg.textContent, /256 KiB/);
+
+  window.close();
+});
+
+test('CLI sync-snapshot.mjs ingests > 100 KiB 47-destination snapshot idempotently without exposing token', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cflab-pub-cli-'));
+  const registryPath = join(dir, 'registry-47.json');
+  const oversizedPath = join(dir, 'registry-oversized.json');
+  const largeDoc = buildLargeSyntheticRegistry(47);
+  writeFileSync(registryPath, JSON.stringify(largeDoc, null, 2));
+  writeFileSync(oversizedPath, JSON.stringify({ ...largeDoc, scope: 'x'.repeat(260 * 1024) }));
+
+  const secretToken = 'cflu_secret_cli_test_token_never_print_1234567890';
+  const seenDigests = new Set();
+  let lastByteLength = 0;
+
+  const server = http.createServer((req, res) => {
+    if (req.url !== '/api/admin/publishing/snapshot' || req.method !== 'POST') {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.headers.authorization !== `Bearer ${secretToken}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'unauthorized', message: 'Invalid or expired session' } }));
+      return;
+    }
+    const chunks = [];
+    let total = 0;
+    req.on('data', chunk => {
+      total += chunk.length;
+      if (total <= 256 * 1024) chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (total > 256 * 1024) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: {
+            code: 'body_too_large',
+            message: 'Publishing registry snapshot exceeds the 256 KiB request body limit. Minify the JSON or remove non-registry data before retrying.',
+          },
+        }));
+        return;
+      }
+      lastByteLength = total;
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const dedup = seenDigests.has(body.expected_sha256);
+      seenDigests.add(body.expected_sha256);
+      res.writeHead(dedup ? 200 : 201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        snapshot: {
+          id: 'snap-cli-47',
+          destination_count: body.document.destinations.length,
+          content_sha256: body.expected_sha256,
+        },
+        deduplicated: dedup,
+      }));
+    });
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const scriptPath = fileURLToPath(new URL('../../scripts/publishing/sync-snapshot.mjs', import.meta.url));
+
+  try {
+    // 1. Initial import (HTTP 201)
+    const { stdout: out1, stderr: err1 } = await execFile(process.execPath, [
+      scriptPath,
+      '--file', registryPath,
+      '--repo', 'example-org/private-registry',
+      '--branch', 'main',
+      '--commit', '0aa204b5794f8cad9a746f180a3a6636386d77df',
+      '--api-url', `http://127.0.0.1:${port}`,
+    ], { env: { ...process.env, CFLAB_ADMIN_SESSION: secretToken }, encoding: 'utf8' });
+
+    assert.ok(lastByteLength > 95 * 1024, `expected CLI POST > 95 KiB, got ${lastByteLength}`);
+    assert.match(out1, /HTTP 201/);
+    assert.match(out1, /"destinations": 47/);
+    assert.equal(out1.includes(secretToken), false, 'CLI must never print session token');
+    assert.equal(err1.includes(secretToken), false, 'CLI must never print session token to stderr');
+
+    // 2. Idempotent reimport (HTTP 200 deduplicated)
+    const { stdout: out2, stderr: err2 } = await execFile(process.execPath, [
+      scriptPath,
+      '--file', registryPath,
+      '--repo', 'example-org/private-registry',
+      '--branch', 'main',
+      '--commit', '0aa204b5794f8cad9a746f180a3a6636386d77df',
+      '--api-url', `http://127.0.0.1:${port}`,
+    ], { env: { ...process.env, CFLAB_ADMIN_SESSION: secretToken }, encoding: 'utf8' });
+
+    assert.match(out2, /HTTP 200/);
+    assert.match(out2, /"deduplicated":true/);
+    assert.equal(out2.includes(secretToken), false);
+    assert.equal(err2.includes(secretToken), false);
+
+    // 3. Oversized (> 256 KiB) payload fails with actionable 413 message
+    let failed = false;
+    try {
+      await execFile(process.execPath, [
+        scriptPath,
+        '--file', oversizedPath,
+        '--repo', 'example-org/private-registry',
+        '--branch', 'main',
+        '--commit', '0aa204b5794f8cad9a746f180a3a6636386d77df',
+        '--api-url', `http://127.0.0.1:${port}`,
+      ], { env: { ...process.env, CFLAB_ADMIN_SESSION: secretToken }, encoding: 'utf8' });
+    } catch (err) {
+      failed = true;
+      const stderr = String(err.stderr || '');
+      assert.match(stderr, /HTTP 413/);
+      assert.match(stderr, /256 KiB/);
+      assert.equal(stderr.includes(secretToken), false);
+    }
+    assert.equal(failed, true, 'expected oversized CLI upload to fail with 413');
+
+    // Verify canonical SHA-256 format from output
+    const digestMatch = /"content_sha256": "([a-f0-9]{64})"/.exec(out1);
+    assert.ok(digestMatch, 'expected 64-char sha256 digest in CLI output');
+    assert.ok(createHash('sha256').digest('hex').length === 64);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

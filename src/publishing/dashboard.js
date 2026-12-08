@@ -805,7 +805,7 @@ export const PUBLISHING_SCRIPT = `(function(){
     }
     html += '</div>'
 
-      + '<div class="panel"><div class="panel-head"><div><h2>Import reviewed registry snapshot</h2><p>Validates schema v2, rejects secrets/dynamic fields, and pins SHA-256 provenance</p></div></div>'
+      + '<div class="panel"><div class="panel-head"><div><h2>Import reviewed registry snapshot</h2><p>Validates schema v2, rejects secrets/dynamic fields, pins SHA-256 provenance (up to 256 KiB JSON)</p></div></div>'
       + '<form id="snap-form">'
       + '<div class="kv-grid">'
       + '<div class="field"><label for="s-repo">Source repository</label><input type="text" id="s-repo" placeholder="owner/repo" required></div>'

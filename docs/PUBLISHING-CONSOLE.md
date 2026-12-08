@@ -38,7 +38,7 @@ All routes mount under `/api/admin/publishing`, inheriting `requireHumanAdmin`: 
 | `GET` | `/api/admin/publishing/destinations/:id` | Full authoring instructions, sources, validation/deploy procedures, approvals, docs, publication & deployment histories, distribution relationships, verification evidence, and known limitations |
 | `GET` | `/api/admin/publishing/routing` | Read-only *"Where should I publish this?"* routing reference with explicit non-publishing exclusions |
 | `GET` | `/api/admin/publishing/snapshots` | Historical snapshot provenance log |
-| `POST` | `/api/admin/publishing/snapshot` | Validate and ingest a reviewed `schema_version: 2` registry snapshot with SHA-256 verification |
+| `POST` | `/api/admin/publishing/snapshot` | Validate and ingest a reviewed `schema_version: 2` registry snapshot with SHA-256 verification (route-specific **256 KiB** JSON request body limit; all other JSON endpoints retain the shared **64 KiB** limit in `src/http.ts`) |
 | `GET` | `/api/admin/publishing/runs` | Recent bounded monitoring run summaries |
 | `POST` | `/api/admin/publishing/monitor/run` | Trigger a bounded read-only probe run on allowlisted endpoints (optional `destination_id`; rejects any arbitrary `url` with `400 arbitrary_url_forbidden`) |
 | `GET` / `PATCH` | `/api/admin/publishing/settings` | Read/update bounded monitoring settings (`monitoring_enabled`, `max_concurrency`, `probe_timeout_ms`); rejects enabling notifications in Phase 4 (`400 notifications_disabled_by_policy`) |
@@ -97,6 +97,12 @@ CFLAB_ADMIN_SESSION="cflu_..." node scripts/publishing/sync-snapshot.mjs \
   --repo hmarquardt/elasticbanana --branch main --commit <sha> \
   --api-url https://cflab.aismallbizguru.com
 ```
+
+### Request body limits & regression coverage
+
+- **Shared default (`src/http.ts`):** `jsonBody()` enforces a streaming `64 KiB` (`DEFAULT_JSON_BODY_MAX_BYTES`) cap for all standard JSON API routes.
+- **Route-specific snapshot limit (`src/publishing/api.ts`):** `POST /api/admin/publishing/snapshot` passes `PUBLISHING_SNAPSHOT_MAX_BYTES = 256 KiB` to `jsonBody()` while preserving streaming cancellation (`readLimited()`), human administrator authentication, schema v2 validation, canonical SHA-256 verification, and secret/dynamic-field rejection. Payloads exceeding `256 KiB` fail closed with HTTP `413` (`body_too_large`) and an actionable message.
+- **Automated coverage:** `test/publishing/api.test.ts` and `test/ui/publishing.test.mjs` verify synthetic 47-destination registries exceeding `100 KiB` across the API, browser `#snap-form`, and `scripts/publishing/sync-snapshot.mjs` CLI, idempotent reimport (`201` → `200 deduplicated`), `> 256 KiB` rejection (`413`), `64 KiB` retention on unrelated routes (`PATCH /api/admin/publishing/settings`, `POST /api/admin/apps`), and `401`/`403` rejection for unauthorized callers.
 
 ---
 

@@ -5,6 +5,10 @@ name: production backups
 # reads (export + read-only introspection) and the R2 job only reads production
 # objects. All writes go to the dedicated backup bucket.
 #
+# The three databases are exported, restored, and uploaded independently, so one
+# database cannot cost the others their backup, but the run as a whole still fails
+# unless every stage succeeded (see the final "Fail the run" step).
+#
 # The schedule stays inert until the repository variable CFLAB_BACKUPS_ENABLED is
 # exactly "true", so no job runs with backup credentials before the bucket, the
 # tokens, and the retention rules have been reviewed. See docs/BACKUP-RESTORE.md.
@@ -39,36 +43,65 @@ jobs:
           cache: npm
       - run: npm ci
 
-      # 1. Read the live schema and row counts, then export each database.
+      # 1. Read the live schema and row counts, then export each database. The three
+      # databases are exported independently: one that cannot be read does not stop
+      # the other two, and the step still fails so the run is red.
       - name: Export all three databases
+        id: export
+        continue-on-error: true
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CFLAB_BACKUP_D1_TOKEN }}
         run: node scripts/backup/d1-export.mjs --out backups
 
       # 2. A backup is not a backup until a restore has succeeded: every export is
       # restored into an isolated local database and compared with its manifest.
+      # Each database is restored independently, so one that fails to restore does
+      # not cost the other two their backups; the step is still red at the end.
       - name: Restore each export into an isolated database and verify it
+        id: restore
+        continue-on-error: true
+        if: always()
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          fail=0
+          found=0
           for manifest in backups/*.manifest.json; do
+            [ -e "$manifest" ] || continue
+            found=1
+            echo "::group::restore $manifest"
             node scripts/backup/restore-verify.mjs \
               --manifest "$manifest" \
               --work-dir backups/restore \
-              --report "backups/restore-$(basename "$manifest" .manifest.json).json"
+              --report "backups/restore-$(basename "$manifest" .manifest.json).json" || fail=1
+            echo "::endgroup::"
           done
+          if [ "$found" -eq 0 ]; then
+            echo "no database was exported, so there is nothing to restore"
+            fail=1
+          fi
+          exit "$fail"
 
       # 3. Upload only the verified artifacts. Date-stamped keys and a
-      # never-overwrite check mean an existing backup cannot be replaced.
+      # never-overwrite check mean an existing backup cannot be replaced, and
+      # --verified-only refuses to store an export whose restore did not pass.
       - name: Upload the verified backups
+        id: upload
+        continue-on-error: true
+        if: always()
         env:
           CFLAB_BACKUP_BUCKET: ${{ vars.CFLAB_BACKUP_BUCKET }}
           R2_ACCESS_KEY_ID: ${{ secrets.CFLAB_BACKUP_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.CFLAB_BACKUP_R2_SECRET_ACCESS_KEY }}
-        run: node scripts/backup/upload-backups.mjs --dir backups --report backups/upload-report.json
+        run: node scripts/backup/upload-backups.mjs --dir backups --verified-only --report backups/upload-report.json
 
       # 4. Fail the run when any database has no backup inside the freshness
-      # window, so a silent backup outage becomes a red workflow.
+      # window, so a silent backup outage becomes a red workflow. This runs even
+      # when an earlier stage failed: the report is the record of which database is
+      # actually stale.
       - name: Report backup freshness
+        id: freshness
+        continue-on-error: true
+        if: always()
         env:
           CFLAB_BACKUP_BUCKET: ${{ vars.CFLAB_BACKUP_BUCKET }}
           R2_ACCESS_KEY_ID: ${{ secrets.CFLAB_BACKUP_R2_ACCESS_KEY_ID }}
@@ -81,6 +114,21 @@ jobs:
           {
             echo '## CFLab backups'
             echo
+            echo "| stage | result |"
+            echo "| --- | --- |"
+            echo "| export | ${{ steps.export.outcome }} |"
+            echo "| restore + verify | ${{ steps.restore.outcome }} |"
+            echo "| upload | ${{ steps.upload.outcome }} |"
+            echo "| freshness | ${{ steps.freshness.outcome }} |"
+            echo
+            for report in backups/export-report-*.json; do
+              [ -e "$report" ] || continue
+              node -e "
+                const r=require('./'+process.argv[1]);
+                for (const b of r.backups) console.log('- exported '+b.database+': '+b.bytes+' bytes, '+b.tables+' tables, largest statement '+b.max_statement_bytes+' bytes, '+b.large_value_count+' split value(s)');
+                for (const f of r.failures ?? []) console.log('- **not exported** '+f.database+': '+f.error);
+              " "$report" >> "$GITHUB_STEP_SUMMARY"
+            done
             for report in backups/*.manifest.json; do
               [ -e "$report" ] || continue
               node -e "const m=require('./'+process.argv[1]);console.log('- '+m.database+': '+m.bytes+' bytes, sha256 '+m.sha256.slice(0,16)+'…, '+m.tables.length+' tables, captured '+m.captured_at)" "$report" >> "$GITHUB_STEP_SUMMARY"
@@ -92,6 +140,21 @@ jobs:
             echo
             echo 'A failed stage means at least one database is not backed up inside its freshness window; see docs/BACKUP-RESTORE.md.'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # The stages above are individually tolerant so that one database cannot cost
+      # the other two their backups. The run as a whole still fails unless every
+      # stage proved, stored, and reported all three databases.
+      - name: Fail the run when any backup stage failed
+        if: always()
+        run: |
+          failed=0
+          for outcome in "${{ steps.export.outcome }}" "${{ steps.restore.outcome }}" "${{ steps.upload.outcome }}" "${{ steps.freshness.outcome }}"; do
+            if [ "$outcome" != 'success' ]; then failed=1; fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "FAIL: a backup stage did not succeed (export=${{ steps.export.outcome }} restore=${{ steps.restore.outcome }} upload=${{ steps.upload.outcome }} freshness=${{ steps.freshness.outcome }})"
+          fi
+          exit "$failed"
 
   files:
     name: R2 file mirror

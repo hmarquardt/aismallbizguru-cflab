@@ -83,15 +83,191 @@ export function sqlLiteral(value) {
   return `'${JSON.stringify(value).replace(/'/g, "''")}'`;
 }
 
-export function insertStatements(table, rows) {
-  return rows.map(row => {
-    const columns = Object.keys(row);
-    const values = columns.map(column => sqlLiteral(row[column]));
-    return `INSERT INTO "${table}" (${columns.map(column => `"${column}"`).join(',')}) VALUES(${values.join(',')});`;
-  });
+// D1 rejects any single statement longer than 100,000 bytes with
+// `statement too long: SQLITE_TOOBIG`; that is its documented SQL statement limit
+// (https://developers.cloudflare.com/d1/platform/limits/). The local D1 runtime
+// that restore-verify.mjs restores into enforces exactly the same number: a
+// 99,999-byte statement restores and a 100,000-byte one fails (measured
+// 2026-12-10 against wrangler 4.135.0). A dump therefore keeps every statement
+// comfortably below the hard limit, so identifier and quoting overhead, a wider
+// table, or a future rounding change cannot push one over it.
+export const D1_MAX_STATEMENT_BYTES = 100000;
+export const DUMP_STATEMENT_BUDGET_BYTES = 60000;
+// D1's SQLite build rejects a single expression nested more than 100 deep
+// ("Expression tree is too large (maximum depth 100)"), so a chunk-append
+// statement concatenates only a bounded number of terms. Consecutive NUL bytes are
+// also merged into one char(...) call, which keeps a run of them to one term.
+export const DUMP_MAX_CONCAT_TERMS = 32;
+export const DUMP_MAX_CHAR_ARGS = 100;
+
+// Splits one value into SQL expressions whose literal form each fits inside
+// `maxBytes`. Three properties are load-bearing:
+//   * the split is by code point, so a surrogate pair is never cut in half;
+//   * the budget is measured on the *escaped* length, because a single quote
+//     doubles when it is escaped (a value that is mostly quotes therefore yields
+//     more, shorter chunks than the same byte count of plain ASCII);
+//   * a NUL byte becomes char(0), because it cannot be carried inside a SQL string
+//     literal.
+// The result is lossless: concatenating the expressions in order reproduces the
+// value exactly.
+export function splitValueExpressions(value, maxBytes = DUMP_STATEMENT_BUDGET_BYTES) {
+  if (!Number.isFinite(maxBytes) || maxBytes < 4) throw new Error(`a literal needs at least 4 bytes of budget, received ${maxBytes}`);
+  const expressions = [];
+  let chunk = '';
+  let encoded = 2; // the surrounding quotes
+  let zeros = 0;
+  const flushZeros = () => {
+    if (!zeros) return;
+    expressions.push(`char(${Array(zeros).fill('0').join(',')})`);
+    zeros = 0;
+  };
+  const flush = () => {
+    flushZeros();
+    if (!chunk) return;
+    expressions.push(`'${chunk.replace(/'/g, "''")}'`);
+    chunk = '';
+    encoded = 2;
+  };
+  for (const character of String(value)) {
+    if (character === '\u0000') {
+      if (zeros === 0 && chunk) {
+        expressions.push(`'${chunk.replace(/'/g, "''")}'`);
+        chunk = '';
+        encoded = 2;
+      }
+      zeros += 1;
+      if (zeros === DUMP_MAX_CHAR_ARGS) flushZeros();
+      continue;
+    }
+    flushZeros();
+    const cost = character === "'" ? 2 : Buffer.byteLength(character, 'utf8');
+    if (encoded + cost > maxBytes) flush();
+    chunk += character;
+    encoded += cost;
+  }
+  flush();
+  return expressions.length ? expressions : ["''"];
 }
 
-// Tables must be inserted parent-before-child: D1's import runs statements in
+// The text a quoted literal would carry. Numbers and booleans keep their own
+// (unquoted) literal and are never chunked, so they are not represented here.
+function quotedText(value) {
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+// The statement that appends one chunk to the row just inserted. `rowid =
+// last_insert_rowid()` addresses exactly that row on the same session.
+function appendSql(table, column) {
+  return { head: `UPDATE "${table}" SET "${column}" = "${column}" || `, tail: ' WHERE rowid = last_insert_rowid();' };
+}
+
+// Distributes `extra` bytes over the chunked columns: proportionally first, then
+// whatever is left to the largest ones. Every column keeps at least its empty
+// literal ("''"), and never more than its own encoded size.
+function distributeChunkBytes(extra, indices, sizes, granted) {
+  let remaining = extra;
+  const total = indices.reduce((sum, index) => sum + sizes[index], 0) || 1;
+  for (const index of indices) {
+    const share = Math.floor(extra * (sizes[index] / total));
+    const give = Math.min(sizes[index] - 2 - granted.get(index), share);
+    granted.set(index, granted.get(index) + give);
+    remaining -= give;
+  }
+  for (const index of [...indices].sort((a, b) => sizes[b] - sizes[a])) {
+    if (remaining <= 0) break;
+    const give = Math.min(sizes[index] - 2 - granted.get(index), remaining);
+    granted.set(index, granted.get(index) + give);
+    remaining -= give;
+  }
+  return remaining;
+}
+
+
+// Every statement needed to restore one row. A row that fits inside the budget is
+// a single INSERT (the ordinary case). A row that does not is written as a short
+// INSERT carrying a real value for every column — so NOT NULL and CHECK
+// constraints see one — followed by `UPDATE ... = ... || '<chunk>'` statements
+// that append the rest of each large value.
+//
+// Only values that serialise to a quoted literal are chunked, so a number keeps its
+// integer literal instead of silently becoming text. `stats.largeValues` records
+// what was split (table, column, and sizes only — never the value itself).
+export function insertRowStatements(table, row, { budget = DUMP_STATEMENT_BUDGET_BYTES, stats } = {}) {
+  const columns = Object.keys(row);
+  const literals = columns.map(column => sqlLiteral(row[column]));
+  const head = `INSERT INTO "${table}" (${columns.map(column => `"${column}"`).join(',')}) VALUES(`;
+  const overhead = Buffer.byteLength(head) + 2; // the closing `);`
+  const separators = Math.max(0, columns.length - 1);
+  const sizes = literals.map(literal => Buffer.byteLength(literal));
+  const total = overhead + separators + sizes.reduce((sum, size) => sum + size, 0);
+  if (total <= budget) return [`${head}${literals.join(',')});`];
+
+  // Move the largest quoted literals out of the INSERT until it fits, then give
+  // them the bytes that are left over as their first chunk.
+  const splittable = columns
+    .map((column, index) => (literals[index].startsWith("'") ? index : -1))
+    .filter(index => index >= 0)
+    .sort((a, b) => sizes[b] - sizes[a]);
+  let fixed = total;
+  const chunked = [];
+  const granted = new Map();
+  for (const index of splittable) {
+    if (fixed <= budget) break;
+    fixed -= sizes[index] - 2;
+    chunked.push(index);
+    granted.set(index, 0);
+  }
+  if (fixed > budget) {
+    throw new Error(`cannot serialise a row of "${table}" inside the ${budget}-byte statement budget: ${columns.length} columns, ${total} encoded bytes, and none is a chunkable text value`);
+  }
+  distributeChunkBytes(budget - fixed, chunked, sizes, granted);
+
+  const values = [...literals];
+  const appends = [];
+  for (const index of chunked) {
+    const appendsBefore = appends.length;
+    const { head: appendHead, tail: appendTail } = appendSql(table, columns[index]);
+    const ceiling = budget - Buffer.byteLength(appendHead) - Buffer.byteLength(appendTail);
+    const allowance = Math.min(2 + granted.get(index), ceiling);
+    const expressions = splitValueExpressions(quotedText(row[columns[index]]), allowance);
+    values[index] = expressions[0];
+    // Consecutive chunks share one statement as long as they fit, so a value with
+    // many NUL bytes cannot turn into one statement per byte.
+    let pending = [];
+    let pendingBytes = 0;
+    const flushPending = () => {
+      if (!pending.length) return;
+      appends.push(`${appendHead}${pending.join(' || ')}${appendTail}`);
+      pending = [];
+      pendingBytes = 0;
+    };
+    for (const expression of expressions.slice(1)) {
+      const cost = Buffer.byteLength(expression) + (pending.length ? 4 : 0); // ' || '
+      // Both limits matter: bytes keep the statement under D1's statement limit,
+      // and terms keep the expression tree under its depth limit.
+      if (pending.length && (pendingBytes + cost > ceiling || pending.length >= DUMP_MAX_CONCAT_TERMS)) flushPending();
+      pending.push(expression);
+      pendingBytes += cost;
+    }
+    flushPending();
+    if (stats) {
+      stats.largeValues.push({
+        table,
+        column: columns[index],
+        bytes: Buffer.byteLength(quotedText(row[columns[index]]), 'utf8'),
+        literal_bytes: sizes[index],
+        statements: 1 + (appends.length - appendsBefore),
+      });
+    }
+  }
+  return [`${head}${values.join(',')});`, ...appends];
+}
+
+export function insertStatements(table, rows, { budget, stats } = {}) {
+  return rows.flatMap(row => insertRowStatements(table, row, { budget, stats }));
+}
+
+
 // auto-commit, so `PRAGMA defer_foreign_keys` cannot rescue an insert that runs
 // before the row it references. Reading the live schema and ordering by the
 // REFERENCES clauses is what makes a dump importable anywhere, not just locally.
@@ -134,7 +310,17 @@ export function orderTablesByDependencies(schema) {
 //   * indexes, triggers, and views after the data;
 //   * internal bookkeeping rows (sqlite_sequence) last, so AUTOINCREMENT counters
 //     survive a restore.
-export function buildDumpSql({ schema, rowsByTable, internalRowsByTable = {} }) {
+//
+// Every statement is kept inside `budget` bytes, so no statement can exceed D1's
+// 100 KB statement limit (see insertRowStatements). When a row had to be split,
+// `stats` reports it and the caller records it in the manifest. A row that spans
+// several statements relies on `last_insert_rowid()` staying pointed at that row,
+// which a trigger that inserts elsewhere would break; that case fails closed here
+// rather than producing a dump that restores to the wrong row.
+export function buildDumpSql({ schema, rowsByTable, internalRowsByTable = {}, budget = DUMP_STATEMENT_BUDGET_BYTES, stats }) {
+  // `large_values` and the statement ceiling are only meaningful for the whole
+  // dump, so the collector is created when the caller did not supply one.
+  const records = stats ?? { largeValues: [] };
   const { ordered } = orderTablesByDependencies(schema);
   const byName = new Map(schema.filter(item => item.type === 'table').map(item => [item.name, item]));
   const lines = ['PRAGMA defer_foreign_keys=TRUE;'];
@@ -142,13 +328,24 @@ export function buildDumpSql({ schema, rowsByTable, internalRowsByTable = {} }) 
     const definition = byName.get(table);
     if (!definition) continue;
     lines.push(`${String(definition.sql).trim().replace(/;$/, '')};`);
-    lines.push(...insertStatements(table, rowsByTable[table] ?? []));
+    lines.push(...insertStatements(table, rowsByTable[table] ?? [], { budget, stats: records }));
   }
   const others = schema
     .filter(item => item.type !== 'table')
     .sort((a, b) => (a.type < b.type ? -1 : a.type > b.type ? 1 : a.name < b.name ? -1 : 1));
   for (const item of others) lines.push(`${String(item.sql).trim().replace(/;$/, '')};`);
-  for (const [table, rows] of Object.entries(internalRowsByTable)) lines.push(...insertStatements(table, rows));
+  for (const [table, rows] of Object.entries(internalRowsByTable)) lines.push(...insertStatements(table, rows, { budget, stats: records }));
+  const triggers = schema.filter(item => item.type === 'trigger').map(item => item.name);
+  if (records.largeValues.length && triggers.length) {
+    throw new Error(`the schema has triggers (${triggers.join(', ')}) and a row needs more than one statement to restore; a trigger that inserts a row would move last_insert_rowid() away from the row being restored`);
+  }
+  const maxStatementBytes = lines.reduce((max, line) => Math.max(max, Buffer.byteLength(line, 'utf8')), 0);
+  if (maxStatementBytes > D1_MAX_STATEMENT_BYTES) {
+    throw new Error(`a dump statement is ${maxStatementBytes} bytes, which exceeds D1's ${D1_MAX_STATEMENT_BYTES}-byte statement limit`);
+  }
+  records.budget = budget;
+  records.maxStatementBytes = maxStatementBytes;
+  records.statements = lines.length;
   return `${lines.join('\n')}\n`;
 }
 

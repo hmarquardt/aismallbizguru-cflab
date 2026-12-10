@@ -154,7 +154,7 @@ is gated by the repository variable `CFLAB_BACKUPS_ENABLED == 'true'`:
 1. `d1-export.mjs` — read-only introspection, then a **read-only logical dump** of
    all three databases: the schema from `sqlite_schema`, every row of every table, and
    `sqlite_sequence`, all through `SELECT`, so the backup credential only ever needs
-   **D1 Read**. Two properties make the dump restorable and consistent:
+   **D1 Read**. Three properties make the dump restorable and consistent:
    * **One request, one transaction.** Every table is read inside a single request.
      D1 executes the statements of one request in one transaction, so the reads share
      a snapshot. Separate requests do not: measured on a temporary database under
@@ -166,20 +166,43 @@ is gated by the repository variable `CFLAB_BACKUPS_ENABLED == 'true'`:
      taken from the live `REFERENCES` clauses, so the file imports in auto-commit mode
      — D1's import endpoint and the `sqlite3` shell included. This is not theoretical:
      an alphabetical dump failed every remote restore until it was fixed (§7.2).
+   * **Bounded statements.** D1 rejects any single statement longer than **100,000
+     bytes** (`statement too long: SQLITE_TOOBIG`). A row that would serialise past
+     the dump's 60,000-byte budget is written as a short `INSERT` carrying a real
+     value for every column, followed by `UPDATE … SET "col" = "col" || '<chunk>'`
+     statements that append the rest of each large value, so the artifact stays a
+     single self-contained, hashable, in-order file. The value is reproduced exactly;
+     the restore verifies it with the same per-table row hash as every other row.
+     The manifest records `statement_budget_bytes`, `max_statement_bytes`, and
+     `large_values` (table, column, and sizes only — never the value), and the run
+     logs a `NOTE` line. Why this exists: an oversized value stopped every scheduled
+     backup on 2026-12-09 and 2026-12-10
+     ([incident record](PRODUCTION-INCIDENT-2026-12-10-BACKUPS.md)).
    `wrangler d1 export` is deliberately *not* the default: the export API requires
    **D1 Write**, which would mean giving the backup job write access to production
    data. `--method export` still uses it for an operator who holds such a token.
 2. `restore-verify.mjs` — restores each dump into an isolated local D1, then
    compares tables, row counts, `PRAGMA quick_check`, `PRAGMA foreign_key_check`,
    and **a canonical per-table row hash recorded in the manifest**. That last check
-   proves the restore reproduces the backed-up data exactly, ordering aside.
+   proves the restore reproduces the backed-up data exactly, ordering aside —
+   including any row whose value had to be appended in chunks.
    **An export that does not restore is never uploaded.**
-3. `upload-backups.mjs` — uploads the verified artifacts with date-stamped keys.
-   The client refuses to overwrite an existing object and refuses to write into
-   `cflab-files` or the legacy LabBox backup bucket.
-4. `backup-status.mjs` — fails the run when either database has no backup younger
-   than 30 hours.
-5. The `files` job mirrors production objects with `r2-mirror.mjs --apply
+3. `upload-backups.mjs --verified-only` — uploads only the artifacts whose restore
+   report says `ok: true`, with date-stamped keys. The client refuses to overwrite an
+   existing object and refuses to write into `cflab-files` or the legacy LabBox
+   backup bucket.
+4. `backup-status.mjs` — fails the run when any of the three databases has no backup
+   younger than 30 hours.
+5. **Independence with a failing aggregate status.** The four stages above run with
+   `continue-on-error` and `if: always()`, and each of them handles its databases
+   independently: an export that fails for one database does not stop the other two,
+   a restore that fails for one database does not stop the other two from being
+   uploaded, and the freshness report always runs. A final step fails the run unless
+   **every** stage succeeded, so a single unbacked-up database is still a red
+   workflow. Exactly this split — a backup run that stops at the first database —
+   made the 2026-12-09/10 incident hide the state of Analytics and Signals
+   ([incident record](PRODUCTION-INCIDENT-2026-12-10-BACKUPS.md)).
+6. The `files` job mirrors production objects with `r2-mirror.mjs --apply
    --limit 2000 --concurrency 8` and verifies a 25-object sample. Eight objects are
    copied at a time (sequential copying of 1,329 objects took ~37 minutes;
    concurrency brings the same work under 4). Reads retry transient 5xx/429/network
@@ -516,6 +539,26 @@ previous bookmark, which is how you undo it. Two practical notes:
 * The backup credentials cannot read Time Travel bookmarks, and the backup token
   cannot export through Cloudflare's export API (that needs D1 Write). Both are
   deliberate consequences of keeping the backup job read-only.
+* **A single value larger than 100 KB has to span several statements.** D1's maximum
+  statement length is 100,000 bytes, so a row whose value crosses the dump budget is
+  written as one short `INSERT` plus `UPDATE … || '<chunk>'` appends. Two consequences
+  follow, and both fail closed rather than corrupting a restore:
+  * a column with a `CHECK` expression (for example `json_valid(...)`) rejects the
+    intermediate values a chunk append would produce, so such a value cannot be
+    backed up by a literal dump at all. No column in the current schema is near the
+    budget; if one ever is, the restore fails loudly with the constraint error.
+  * the appends address the row with `rowid = last_insert_rowid()`, which a trigger
+    that inserts a row would move. A schema with any trigger and a row that needs
+    chunking is refused at export time with a named error, not silently mis-restored.
+* **A dump has to fit in one D1 query result.** The snapshot read returns every table
+  in a single request, and D1 refuses a query result larger than **50 MB**
+  (in effect since 2026-11-04). Measured 2026-12-10: `cflab` 19.7 MB (39% of the
+  limit), `cflab-analytics` 4.1 MB (8%), `cflab-bitcoin-signals` 9.8 MB (20%).
+  Beyond that the read fails and the backup fails closed; a chunked read would no
+  longer be one snapshot, so it needs a design change (and an explicit decision),
+  not a retry.
+* A value holding many NUL bytes costs one `char(...)` term per 100 bytes; such a
+  value restores correctly but produces more statements than an ordinary one.
 
 ### 6.5 Disaster recovery checklist
 
@@ -694,6 +737,34 @@ data into a real SQLite database, repeated on every daily backup.
 `Time Travel restore` was deliberately **not** exercised: it is destructive in place
 against a live database and is documented as an operator action only (§6.3).
 
+### 7.6 Statement-limit incident and reproduction (2026-12-09 → 2026-12-10)
+
+Two scheduled runs failed — [48223230412](https://github.com/hmarquardt/aismallbizguru-cflab/actions/runs/48223230412)
+and [48466777891](https://github.com/hmarquardt/aismallbizguru-cflab/actions/runs/48466777891),
+both on `main` at `5e66361` — during the isolated local restore of `cflab` with
+`statement too long: SQLITE_TOOBIG`. All three exports had succeeded and the file
+mirror had run; the upload and the freshness check never executed. The full record,
+including the affected backup window, is
+[the incident note](PRODUCTION-INCIDENT-2026-12-10-BACKUPS.md).
+
+Measured limits and the reproduction (read-only, local D1, wrangler 4.135.0):
+
+| Probe | Result |
+| --- | --- |
+| `d1 execute --file` with a 99,000-byte `INSERT` | restores ✔ |
+| ...with a 99,999-byte `INSERT` | restores ✔ |
+| ...with a 100,000-byte `INSERT` | `statement too long: SQLITE_TOOBIG` ✘ |
+| 300 KB value written as `INSERT` + `UPDATE … \|\| '<chunk>'` | restores byte-identically, `quick_check=ok`, 0 foreign-key violations ✔ |
+
+The documented D1 limits that bound this design: **maximum SQL statement length
+100,000 bytes**, **maximum string/BLOB/row size 2,000,000 bytes**, **maximum query
+result size 50 MB**, **maximum file import size 5 GB**, and a local SQLite
+**expression depth of 100**. The dump budget is 60,000 bytes per statement with at
+most 32 concatenation terms per statement and at most 100 `char(...)` arguments, so
+it sits below all of them with margin.
+
+Regression coverage: `test/backup/large-values.test.mjs` (§10).
+
 
 ## 8. Legacy LabBox archives (inventory only — nothing deleted)
 
@@ -727,7 +798,9 @@ separate, deliberate task, not a side effect of this phase.
 | Signal | Where | Failure mode |
 | --- | --- | --- |
 | Backup freshness (≤ 30 h) | `backup-status.mjs` in the daily workflow, covering `cflab`, `cflab-analytics`, and `cflab-bitcoin-signals` | red workflow run; the report names the stale or missing database and its age |
-| Restore proof on every run | `restore-verify.mjs` step | the run stops before uploading, so a broken export never becomes a stored backup |
+| Restore proof on every run | `restore-verify.mjs` step | the run stops uploading that database, so a broken export never becomes a stored backup |
+| Per-stage outcome | the workflow summary table plus the final gate step | a stage that did not succeed fails the run, even though the other stages kept going |
+| Statement size in the dump | `statement_budget_bytes` / `max_statement_bytes` / `large_value_count` in the manifest, plus the `NOTE` lines in the export log | a value that needs chunking is visible before it becomes a problem; a statement near the ceiling is a warning that a schema or a data shape changed |
 | Integrity of stored artifacts | manifest SHA-256 checked on download and on verification | `download-backup.mjs` refuses a mismatch |
 | Mirror integrity | `--verify --sample 25` each run, `--verify` for everything on demand | red workflow run listing the offending keys |
 | Production revision drift | `drift.yml` (daily) | red workflow run |
@@ -749,11 +822,27 @@ Implemented, committed, and tested:
 * `.github/workflows/restore-drill.yml` (manual; `mode=prepare` creates nothing,
   `mode=execute` needs `confirm=RESTORE-DRILL`, and the evidence is uploaded as a
   90-day artifact)
-* `test/backup/*.test.mjs` (**46 tests**: SigV4 vector, export verification, manifest
+* `test/backup/*.test.mjs` (**63 tests**: SigV4 vector, export verification, manifest
   integrity, foreign-key dump ordering, sequence restoration, freshness, mirror
   planning/verification, mirror recovery and superseded-version selection,
-  setup-policy evaluation, credential guards, the read-only production client, and the
-  production-target refusal)
+  setup-policy evaluation, credential guards, the read-only production client, the
+  production-target refusal, oversized-value chunking (large JSON, unicode, NUL,
+  escaping expansion, several large columns, exact restored row hashes against a real
+  local D1), per-database export isolation, upload-only-when-verified, and freshness
+  after a failed restore)
+
+### State after the statement-limit fix (2026-12-10)
+
+`cflab` produced no stored backup between the last successful run
+(2026-12-08T03:40Z, stamp `20261208T034013Z`, all three databases verified and
+uploaded) and the fix. The dump/restore path now bounds every statement, the
+workflow keeps the three databases independent while still failing as a whole, and
+the regression suite restores an oversized row into a real local D1. **A release of
+this change through the gated pipeline, a fresh green backup run, a freshness report
+below 30 hours for all three databases, and the gated remote restore drill are still
+outstanding** — they need the deployment gate, the backup credentials, and operator
+approval respectively. Details and the exact commands are in
+[PRODUCTION-INCIDENT-2026-12-10-BACKUPS.md](PRODUCTION-INCIDENT-2026-12-10-BACKUPS.md).
 
 ### State after Phase 5 (2026-10-16)
 

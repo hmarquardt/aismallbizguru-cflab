@@ -6,7 +6,7 @@ import {
 } from '../../scripts/backup/lib.mjs';
 import { assessFreshness } from '../../scripts/backup/backup-status.mjs';
 import { PRODUCTION_DATABASES, assertNotProductionTarget, databaseFor } from '../../scripts/backup/restore-verify.mjs';
-import { DATABASES } from '../../scripts/backup/d1-export.mjs';
+import { DATABASES, exportSelectedDatabases } from '../../scripts/backup/d1-export.mjs';
 import { readConfig } from '../../scripts/ci/verify-deployment-target.mjs';
 
 const TABLES = ['apps', 'd1_migrations', 'files'];
@@ -225,6 +225,53 @@ test('internal bookkeeping rows are dumped last', () => {
   });
   assert.ok(sql.indexOf("INSERT INTO \"records\"") < sql.indexOf('INSERT INTO "sqlite_sequence"'), 'the sequence counter is restored after the rows');
   assert.match(sql, /INSERT INTO "sqlite_sequence" \("name","seq"\) VALUES\('records',4\);/);
+});
+
+test('one database failing to export does not stop the others, and still fails the run', async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const dir = mkdtempSync(path.join(tmpdir(), 'cflab-export-isolation-'));
+  const database = label => ({
+    binding: label === 'cflab' ? 'DB' : 'ANALYTICS', label,
+    config: 'wrangler.jsonc', localConfig: 'wrangler.local.jsonc', minimumBytes: 1,
+    databaseId: label === 'cflab' ? 'cb2d2eb4-2817-4581-8e50-d69212650adf' : '54e8af8e-3345-40e7-88fd-462a688421b5',
+  });
+  const rows = (...results) => ({ status: 0, output: JSON.stringify(results.map(entries => ({ results: entries, success: true }))) });
+  // A run that answers the read-only introspection for the healthy database and
+  // fails outright for the broken one.
+  const run = (args, options = {}) => {
+    const binding = args[2];
+    const sql = args.at(-1) ?? '';
+    if (binding === 'ANALYTICS') throw new Error('D1 is overloaded [code: 7429]');
+    if (args.includes('--version')) return { status: 0, output: 'wrangler 4.135.0' };
+    if (args[1] === 'time-travel') return { status: 0, output: 'Version: abc123' };
+    if (sql.includes('sqlite_schema')) return rows([
+      { type: 'table', name: 'apps', sql: 'CREATE TABLE apps(id TEXT PRIMARY KEY)' },
+      { type: 'table', name: 'd1_migrations', sql: 'CREATE TABLE d1_migrations(id INTEGER PRIMARY KEY, name TEXT)' },
+    ]);
+    if (sql.includes('COUNT(*)')) return rows([{ n: 1 }], [{ n: 1 }]);
+    if (sql.startsWith('SELECT * FROM "apps"; SELECT * FROM "d1_migrations"')) return rows([{ id: 'a' }], [{ id: 1, name: '0001_initial.sql' }]);
+    if (sql.includes('sqlite_sequence')) return options.allowFailure ? { status: 1, output: 'no such table: sqlite_sequence' } : rows([]);
+    throw new Error(`unexpected query ${sql.slice(0, 40)}`);
+  };
+
+  const { results, failures } = await exportSelectedDatabases({
+    databases: [database('cflab'), database('cflab-analytics')],
+    outDir: dir, stamp: '20261210T000000Z', run,
+  });
+  assert.equal(results.length, 1, 'the healthy database still produces a backup');
+  assert.equal(results[0].database, 'cflab');
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].database, 'cflab-analytics');
+  assert.match(failures[0].error, /D1 is overloaded/);
+  // The recorded outcome is a run-level failure, not a silent success.
+  assert.ok(failures.length > 0);
+
+  const manifest = await import('node:fs').then(fs => JSON.parse(fs.readFileSync(path.join(dir, 'cflab-20261210T000000Z.manifest.json'), 'utf8')));
+  assert.equal(manifest.statement_budget_bytes, 60000);
+  assert.ok(manifest.max_statement_bytes > 0 && manifest.max_statement_bytes <= 60000);
+  assert.equal(manifest.large_value_count, undefined, 'a small dump records no split values');
 });
 
 test('row hashes are order-independent and detect any data change', () => {

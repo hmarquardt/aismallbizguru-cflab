@@ -47,13 +47,19 @@ commands are in [DEPLOYMENT.md](docs/DEPLOYMENT.md).
   anything is uploaded; `cflab-files` is mirrored append-only and content-addressed so
   a deletion or replacement cannot propagate. Never delete, overwrite, or "tidy" a
   stored backup, never write backups into `cflab-files`, and never restore into a
-  production database as part of a test. Two properties of the dump are load-bearing
+  production database as part of a test. Three properties of the dump are load-bearing
   and must not be "simplified" away: every table is read **inside one request** (one
   transaction, recorded as `consistency: single-request-snapshot`; per-request reads
-  tore 84% of the time in a controlled experiment), and tables are **created and
+  tore 84% of the time in a controlled experiment), tables are **created and
   populated parents-before-children** from the live `REFERENCES` clauses (an
-  alphabetical dump failed every remote D1 restore). The procedures and the retention
-  policy are in [BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md).
+  alphabetical dump failed every remote D1 restore), and **no statement exceeds D1's
+  100,000-byte statement limit** — a row too large for one literal keeps every column
+  in a short `INSERT` and appends the rest with `UPDATE … || '<chunk>'`, never by
+  truncating or by dropping verification (2026-12-10 incident:
+  [PRODUCTION-INCIDENT-2026-12-10-BACKUPS.md](docs/PRODUCTION-INCIDENT-2026-12-10-BACKUPS.md)).
+  The three databases are exported, restored, and uploaded independently, and the run
+  as a whole still fails if any of them is not fresh and verified. The procedures and
+  the retention policy are in [BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md).
 
 ## Release completion and partial-deployment recovery (required)
 

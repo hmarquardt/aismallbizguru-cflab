@@ -95,6 +95,69 @@ test('backups cannot be written into a production or legacy bucket', () => {
   assert.throws(() => r2FromEnvironment({}), /missing backup configuration/);
 });
 
+test('an export whose restore failed is never uploaded, and its database stays stale', async () => {
+  const { mkdtempSync, writeFileSync, mkdirSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const dir = mkdtempSync(path.join(tmpdir(), 'cflab-partial-upload-'));
+  const { uploadBackups } = await import('../../scripts/backup/upload-backups.mjs');
+  const { assessFreshness, loadBackupManifests } = await import('../../scripts/backup/backup-status.mjs');
+  const { sha256Bytes } = await import('../../scripts/backup/lib.mjs');
+
+  const capturedAt = '2026-12-10T03:45:42Z';
+  const write = (database, restoreOutcome) => {
+    const sql = `PRAGMA defer_foreign_keys=TRUE;\nCREATE TABLE IF NOT EXISTS "d1_migrations"(id INTEGER);\nINSERT INTO "d1_migrations" ("id") VALUES(1);\n`;
+    const file = `${database}-20261210T034542Z.sql`;
+    writeFileSync(path.join(dir, file), sql);
+    writeFileSync(path.join(dir, `${file}.sha256`), `${sha256Bytes(sql)}  ${file}\n`);
+    writeFileSync(path.join(dir, `${database}-20261210T034542Z.manifest.json`), JSON.stringify({
+      schema_version: 1, kind: 'd1-export', database, database_id: 'id', captured_at: capturedAt,
+      stamp: '20261210T034542Z', format: 'sql', file, bytes: Buffer.byteLength(sql), sha256: sha256Bytes(sql),
+      tables: ['d1_migrations'], row_counts: { d1_migrations: 1 }, source: 'test', tool: 'wrangler', tool_version: '4.135.0',
+    }, null, 2));
+    writeFileSync(path.join(dir, `restore-${database}-20261210T034542Z.json`), JSON.stringify({
+      database, mode: 'local', ok: restoreOutcome, quickCheck: restoreOutcome ? 'ok' : 'unknown',
+    }));
+  };
+  write('cflab', false);          // statement too long: SQLITE_TOOBIG
+  write('cflab-analytics', true); // restored and verified
+
+  const fake = fakeR2({});
+  const result = await uploadBackups({ dir, client: clientFor(fake), verifiedOnly: true });
+  assert.deepEqual(result.uploaded.map(entry => entry.database), ['cflab-analytics']);
+  assert.deepEqual(result.skipped.map(entry => entry.database), ['cflab']);
+  assert.match(result.skipped[0].reason, /ok=false/);
+  assert.equal(fake.calls.filter(call => call.method === 'PUT').length, 3, 'only the verified backup is stored (sql + checksum + manifest)');
+
+  // The freshness report still runs, and it names the database whose restore failed.
+  const manifests = await loadBackupManifests({ client: clientFor(fake) });
+  const freshness = assessFreshness({ databases: ['cflab', 'cflab-analytics'], manifests, now: Date.parse('2026-12-10T06:00:00Z'), maxAgeHours: 30 });
+  assert.equal(freshness.ok, false);
+  assert.deepEqual(freshness.report.map(entry => [entry.database, entry.status]), [['cflab', 'missing'], ['cflab-analytics', 'fresh']]);
+  assert.match(freshness.stale.join(' '), /cflab: no backup found/);
+});
+
+test('without --verified-only an artifact is still uploaded only when it matches its manifest', async () => {
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const dir = mkdtempSync(path.join(tmpdir(), 'cflab-upload-'));
+  const { uploadBackups } = await import('../../scripts/backup/upload-backups.mjs');
+  const { sha256Bytes } = await import('../../scripts/backup/lib.mjs');
+  const sql = 'PRAGMA defer_foreign_keys=TRUE;\n';
+  const file = 'cflab-20261210T034542Z.sql';
+  writeFileSync(path.join(dir, file), sql);
+  writeFileSync(path.join(dir, `${file}.sha256`), `${sha256Bytes(sql)}  ${file}\n`);
+  writeFileSync(path.join(dir, 'cflab-20261210T034542Z.manifest.json'), JSON.stringify({
+    schema_version: 1, kind: 'd1-export', database: 'cflab', captured_at: '2026-12-10T03:45:42Z', stamp: '20261210T034542Z',
+    format: 'sql', file, bytes: Buffer.byteLength(sql), sha256: sha256Bytes(sql), tables: [], row_counts: {},
+  }));
+  const fake = fakeR2({});
+  const result = await uploadBackups({ dir, client: clientFor(fake) });
+  assert.deepEqual(result.uploaded.map(entry => entry.database), ['cflab']);
+  assert.deepEqual(result.skipped, []);
+});
+
 test('mirror keys are content-addressed so a deletion cannot propagate', () => {
   assert.equal(mirrorKeyFor('apps/x/photo.jpg', 'abc123'), 'files/abc123/apps/x/photo.jpg');
   const plan = planMirror({

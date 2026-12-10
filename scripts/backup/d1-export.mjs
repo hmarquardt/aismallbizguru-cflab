@@ -119,7 +119,13 @@ export function dumpDatabase(database, { run = wrangler } = {}) {
     rowCounts[table] = rowsByTable[table].length;
     rowHashes[table] = canonicalRowHash(rowsByTable[table]);
   }
-  return { schema, tables: ordered, rowsByTable, rowCounts, rowHashes, internalRowsByTable, cycles, consistency, sql: buildDumpSql({ schema, rowsByTable, internalRowsByTable }) };
+  // `stats` records how the dump stayed inside D1's statement limit: the ceiling
+  // it reached and every value that had to be split (table, column, sizes — never
+  // the value itself). It goes into the manifest so a large row is visible without
+  // reading the artifact.
+  const stats = { largeValues: [] };
+  const sql = buildDumpSql({ schema, rowsByTable, internalRowsByTable, stats });
+  return { schema, tables: ordered, rowsByTable, rowCounts, rowHashes, internalRowsByTable, cycles, consistency, sql, stats };
 }
 
 // Best-effort Time Travel bookmark, recorded so an operator can see which point in
@@ -148,6 +154,7 @@ export async function exportDatabase(database, { outDir, stamp = compactStamp(),
   let consistency;
   let bookmarkBefore;
   let bookmarkAfter;
+  let dumpStats;
   if (method === 'dump') {
     // Default: read-only SELECT dump, so the backup credential needs D1 Read only.
     bookmarkBefore = currentBookmark(database, { run });
@@ -157,6 +164,7 @@ export async function exportDatabase(database, { outDir, stamp = compactStamp(),
     rowHashes = dump.rowHashes;
     schemaHash = canonicalRowHash(dump.schema);
     consistency = dump.consistency;
+    dumpStats = dump.stats;
     if (dump.cycles.length) throw new Error(`${database.label}: the schema has a foreign-key reference cycle (${dump.cycles.join(', ')}), so a dump cannot be ordered safely`);
     verification = verifyExport({ sql, expectedTables: tables, liveCounts: dump.rowCounts, minimumBytes: database.minimumBytes });
     source = `read-only SELECT dump of ${database.binding} (${dump.consistency})`;
@@ -204,12 +212,43 @@ export async function exportDatabase(database, { outDir, stamp = compactStamp(),
   if (bookmarkAfter) manifest.bookmark_after = bookmarkAfter;
   if (rowHashes) manifest.row_hashes = rowHashes;
   if (schemaHash) manifest.schema_hash = schemaHash;
+  if (dumpStats) {
+    manifest.statement_budget_bytes = dumpStats.budget;
+    manifest.max_statement_bytes = dumpStats.maxStatementBytes;
+    manifest.statements = dumpStats.statements;
+    if (dumpStats.largeValues.length) {
+      // Sizes and identifiers only: a manifest is stored and read by operators, so
+      // it must never carry row contents.
+      manifest.large_value_count = dumpStats.largeValues.length;
+      manifest.large_values = [...dumpStats.largeValues]
+        .sort((a, b) => b.bytes - a.bytes)
+        .slice(0, 50)
+        .map(entry => ({ table: entry.table, column: entry.column, bytes: entry.bytes, literal_bytes: entry.literal_bytes, statements: entry.statements }));
+    }
+  }
   if (Object.keys(verification.internalRowCounts).length) manifest.internal_row_counts = verification.internalRowCounts;
   const manifestPath = path.join(outDir, path.basename(keys.manifest));
   writeJsonFile(manifestPath, manifest);
   writeFileSync(path.join(outDir, path.basename(keys.checksum)), `${sha256}  ${path.basename(keys.sql)}\n`);
 
   return { database: database.label, keys, sqlPath, manifestPath, manifest, verification };
+}
+
+// Exports each selected database independently. A failure is recorded against that
+// database and the loop continues, so one bad database cannot stop the other two
+// from producing (and later uploading, if they also restore) their artifacts. The
+// caller turns `failures` into a non-zero exit, so the run as a whole still fails.
+export async function exportSelectedDatabases({ databases, outDir, stamp = compactStamp(), method = 'dump', gitRevision, run = wrangler, exportOne = exportDatabase }) {
+  const results = [];
+  const failures = [];
+  for (const database of databases) {
+    try {
+      results.push(await exportOne(database, { outDir, stamp, gitRevision, method, run }));
+    } catch (error) {
+      failures.push({ database: database.label, error: error?.message ?? String(error) });
+    }
+  }
+  return { results, failures };
 }
 
 function parseArgs(argv) {
@@ -238,21 +277,33 @@ async function main() {
   }
   const selected = DATABASES.filter(database => options.database === 'all' || database.binding === options.database);
   if (!selected.length) throw new Error(`--database must be one of ${DATABASES.map(d => d.binding).join(', ')}, or all`);
-  const results = [];
-  for (const database of selected) {
-    const result = await exportDatabase(database, { outDir: options.outDir, stamp: options.stamp, gitRevision: process.env.GITHUB_SHA, method: options.method });
+  const { results, failures } = await exportSelectedDatabases({ databases: selected, outDir: options.outDir, stamp: options.stamp, method: options.method, gitRevision: process.env.GITHUB_SHA });
+  for (const result of results) {
     const rows = Object.values(result.manifest.row_counts).reduce((sum, count) => sum + count, 0);
     console.log(`OK    ${result.database}: ${result.verification.bytes} bytes, sha256 ${result.manifest.sha256.slice(0, 16)}…, ${result.manifest.tables.length} tables, ${rows} rows -> ${result.sqlPath}`);
-    results.push(result);
+    // A value larger than the statement budget is the one case where the artifact
+    // has more statements than rows; say so, without printing the value.
+    for (const entry of result.manifest.large_values ?? []) {
+      console.log(`NOTE  ${result.database}: ${entry.table}.${entry.column} is ${entry.bytes} bytes and is written as ${entry.statements} statements so it stays under D1's ${result.manifest.max_statement_bytes}-byte statement ceiling`);
+    }
+  }
+  if (failures.length) {
+    // One database failing must not hide the others: the exits below make the run
+    // red, while every database that did export keeps its artifact and manifest.
+    for (const failure of failures) console.error(`FAIL  ${failure.database}: ${failure.error}`);
   }
   writeJsonFile(path.join(options.outDir, `export-report-${options.stamp}.json`), {
     stamp: options.stamp,
     backups: results.map(result => ({
       database: result.database, keys: result.keys, bytes: result.manifest.bytes,
       sha256: result.manifest.sha256, tables: result.manifest.tables.length,
+      max_statement_bytes: result.manifest.max_statement_bytes,
+      large_value_count: result.manifest.large_value_count ?? 0,
     })),
+    failures,
   });
-  console.log(`OK    wrote ${results.length} backup(s) to ${options.outDir}`);
+  console.log(`OK    wrote ${results.length} backup(s) to ${options.outDir}${failures.length ? `, ${failures.length} database(s) failed` : ''}`);
+  if (failures.length) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

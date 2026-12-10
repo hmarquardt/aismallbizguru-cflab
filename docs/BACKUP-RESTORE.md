@@ -833,15 +833,22 @@ Implemented, committed, and tested:
 
 ### State after the statement-limit fix (2026-12-10)
 
-`cflab` produced no stored backup between the last successful run
-(2026-12-08T03:40Z, stamp `20261208T034013Z`, all three databases verified and
-uploaded) and the fix. The dump/restore path now bounds every statement, the
-workflow keeps the three databases independent while still failing as a whole, and
-the regression suite restores an oversized row into a real local D1. **A release of
-this change through the gated pipeline, a fresh green backup run, a freshness report
-below 30 hours for all three databases, and the gated remote restore drill are still
-outstanding** — they need the deployment gate, the backup credentials, and operator
-approval respectively. Details and the exact commands are in
+Backups are **re-established**. Run
+[48574011989](https://github.com/hmarquardt/aismallbizguru-cflab/actions/runs/48574011989)
+exported, restored, verified, and uploaded all three databases at
+`2026-12-10T14:56Z` (stamp `20261210T145711Z`) with `quick_check=ok`, zero foreign-key
+violations, matching row hashes, and a freshness report of 0.1 h. The dump now bounds
+every statement at 60,000 bytes, and the oversized
+`pub_registry_snapshots.raw_json` value (103,692 bytes) is written as two statements
+and reported in the log and the manifest. The workflow keeps the three databases
+independent while failing as a whole.
+
+Before that run, `cflab` had no stored backup newer than
+2026-12-08T03:40Z (stamp `20261208T034013Z`). Two follow-ups remain: merging the fix
+through the gated release pipeline (PR
+[#11](https://github.com/hmarquardt/aismallbizguru-cflab/pull/11)) and the gated remote
+restore drill, which is the only way to demonstrate that the chunked appends restore
+through D1's real import path. Details, evidence, and the exact drill commands are in
 [PRODUCTION-INCIDENT-2026-12-10-BACKUPS.md](PRODUCTION-INCIDENT-2026-12-10-BACKUPS.md).
 
 ### State after Phase 5 (2026-10-16)

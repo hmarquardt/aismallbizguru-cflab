@@ -1,11 +1,12 @@
 # Consecutive production D1 backup failures — December 9–10, 2026
 
-Status: **fix implemented and validated locally; the production backups are not yet
-re-established.** No scheduled run has produced a stored, verified backup for any of
-the three databases since 2026-12-08T03:40Z. Closing this incident needs a gated
-release of this change, one fresh green backup run, and a freshness report below 30
-hours for `cflab`, `cflab-analytics`, and `cflab-bitcoin-signals` (see
-[What is still outstanding](#what-is-still-outstanding)).
+Status: **backups are re-established** — the authorized backup workflow produced
+stored, verified, fresh backups for all three databases on 2026-12-10T14:56Z (see
+[Verified recovery](#verified-recovery-20261210t1456z)). Two follow-ups remain before
+this is fully closed: merging the fix through the gated release pipeline, and the
+gated remote restore drill (both need the operator, and the drill needs explicit
+approval). The period from 2026-12-08T03:40Z to 2026-12-10T14:56Z had no verified
+backup copy of any database.
 
 ## Evidence and root cause
 
@@ -48,11 +49,20 @@ observations) and the restore failed.
 
 The offending statement is an `INSERT INTO "pub_registry_snapshots"` row whose
 `raw_json` literal exceeds the statement limit. Table and column are identified from
-the schema and the export delta; **the exact byte length of that value cannot be
-quoted from here**, because reading the production export needs the backup
-credentials, which this environment does not hold. The tooling now reports it
-directly: the manifest records `large_values: [{table, column, bytes, literal_bytes,
-statements}]` and the export log prints a `NOTE` line, without ever logging the value.
+the schema and the export delta. The first export with the instrumented tooling
+measured the value exactly, without logging its contents:
+
+```text
+NOTE  cflab: pub_registry_snapshots.raw_json is 103692 bytes and is written as
+      2 statements so it stays under D1's 60000-byte statement ceiling
+```
+
+That is 103,692 bytes of JSON in one column, so the single-statement form of that row
+was at least 103,692 bytes plus escaping, its identifiers, and the `INSERT` prefix —
+comfortably over D1's 100,000-byte limit, and independent of how many quotes the
+document contains. The manifest records the same fact as
+`large_values: [{table: "pub_registry_snapshots", column: "raw_json", bytes: 103692,
+...}]`.
 
 
 ## Remediation
@@ -117,6 +127,47 @@ Headroom recorded by these tests and by the export log: statement ceiling 60,000
 (20%); the export keeps the whole dump in memory (19.7 MB) and raises wrangler's
 `maxBuffer` to 256 MB.
 
+## Verified recovery (2026-12-10T14:56Z)
+
+Run [48574011989](https://github.com/hmarquardt/aismallbizguru-cflab/actions/runs/48574011989)
+— the authorized `production backups` workflow, dispatched with this branch because a
+fix cannot reach production's scheduled job before it is merged — finished **green**
+with all four stages successful:
+
+| Stage | Result |
+| --- | --- |
+| export | `cflab` 20,043,624 bytes / 39 tables / 4,945 rows; `cflab-analytics` 4,093,351 / 23 / 11,170; `cflab-bitcoin-signals` 9,900,129 / 13 / 19,006 |
+| restore + verify (all three) | `quick_check=ok`, `foreign_key_violations=0`, row hashes equal; restore/verify 12.1 s/42.0 s, 22.8 s/26.5 s, 37.6 s/17.0 s |
+| upload (all three) | `d1/cflab/2026-12-10/cflab-20261210T145711Z.sql`, `d1/cflab-analytics/2026-12-10/cflab-analytics-20261210T145711Z.sql`, `d1/cflab-bitcoin-signals/2026-12-10/cflab-bitcoin-signals-20261210T145711Z.sql` |
+| freshness | `"ok": true`, `max_age_hours: 30`, `age_hours: 0.1` for all three databases |
+
+The oversized value is reported and handled, not hidden:
+
+```text
+OK    cflab: 20043624 bytes, sha256 b2ed062ade754abb…, 39 tables, 4945 rows -> backups/cflab-20261210T145711Z.sql
+NOTE  cflab: pub_registry_snapshots.raw_json is 103692 bytes and is written as 2 statements so it stays under D1's 60000-byte statement ceiling
+```
+
+The run was dispatched from `fix/backup-statement-limit` (`69c9e5f`), so those
+manifests record that `git_revision`. The scheduled run after the merge records a
+`main` commit; the artifacts themselves are production data and do not depend on the
+tooling revision.
+
+The **stored** artifacts (downloaded back from the bucket, not the runner's local
+copies) were then restored and verified again by the drill in its non-creating mode,
+run [48575328084](https://github.com/hmarquardt/aismallbizguru-cflab/actions/runs/48575328084)
+(`mode=prepare`, stamp `20261210T145711Z`):
+
+| Database | Restored from the bucket | Result |
+| --- | --- | --- |
+| `cflab` | 39 tables, 4,945 rows | row hashes equal, `quick_check=ok`, 0 foreign-key violations |
+| `cflab-analytics` | 23 tables, 11,170 rows | row hashes equal, `quick_check=ok`, 0 foreign-key violations |
+| `cflab-bitcoin-signals` | 13 tables, 19,006 rows | row hashes equal, `quick_check=ok`, 0 foreign-key violations |
+
+`mode=execute` (which would create temporary D1 databases and restore through D1's
+real import path) was deliberately **not** run: it is billable and gated behind
+`confirm=RESTORE-DRILL`, which is an operator decision.
+
 ## Backup window
 
 | Step | Time (UTC) |
@@ -135,22 +186,29 @@ backup for `cflab` has been older than the 30-hour freshness limit since
 
 ## What is still outstanding
 
-1. **Release the change through the gated pipeline.** Leave
+1. **Merge the fix to `main` through the gated pipeline.** Leave
    `CLOUDFLARE_DEPLOY_ENABLED` exactly as found; do not flip it to force this out.
-   Push to `main` → `validate` → `deploy` → `verify`, then run
+   PR: [#11](https://github.com/hmarquardt/aismallbizguru-cflab/pull/11). Push to
+   `main` → `validate` → `deploy` → `verify`, then run
    `node scripts/verify-production.mjs --service all --revision <sha>` and
-   `node scripts/verify-drift.mjs`.
-2. **Run a fresh backup** — `production backups` (`workflow_dispatch` on `main`, or the
-   next scheduled run) — and confirm all four stages are green: the export `NOTE` line
-   for the oversized value, `quick_check=ok` with 0 foreign-key violations in all three
-   restore reports, three uploaded artifacts, and a freshness report below 30 hours for
-   all three databases. Record the new stamps here.
-3. **Run the gated remote restore drill** (`restore drill`, `mode=prepare` first, then
-   `mode=execute` with `confirm=RESTORE-DRILL`) to prove that the chunked appends also
-   restore through the real D1 import path, not only through local D1. That is the one
-   property local evidence cannot demonstrate, and it needs `CFLAB_RESTORE_D1_TOKEN`
-   plus operator approval because it creates temporary databases.
-4. **Optional follow-up:** `raw_json` keeps a full copy of another repository's
+   `node scripts/verify-drift.mjs`. The change is scripts, tests, and docs only, so it
+   does not alter the Worker's behaviour; it still travels through the same pipeline as
+   anything else on `main`. The next scheduled backup then records a `main` revision in
+   its manifests.
+2. **Run the gated remote restore drill** (`restore drill`, `mode=prepare` was run and
+   passed; `mode=execute` follows) to prove that the chunked appends also restore
+   through the real D1 import path, not only through local D1. That is the one property
+   local evidence cannot demonstrate, and it needs `CFLAB_RESTORE_D1_TOKEN` plus
+   operator approval because it creates temporary databases:
+
+   ```sh
+   gh workflow run restore-drill.yml -f mode=prepare -f database=all
+   gh workflow run restore-drill.yml -f mode=execute -f confirm=RESTORE-DRILL -f database=all
+   ```
+
+   Drill the 2026-12-10 artifacts; `-f stamp=20261210T145711Z` selects them explicitly.
+   The teardown commands are printed by the run (temporary databases only).
+3. **Optional follow-up:** `raw_json` keeps a full copy of another repository's
    document inside the primary database. An ingestion-side size policy would stop a
    single row from growing unbounded; that is an application decision, not part of
    this fix.

@@ -215,12 +215,51 @@ test('the chain check names each broken link', () => {
   assert.deepEqual(verifyDatabaseChain({ database: 'cflab', manifest, restore, upload, stored }), []);
   assert.deepEqual(
     verifyDatabaseChain({ database: 'cflab', manifest, restore: { ...restore, quickCheck: 'failed' }, upload, stored }),
-    ['the restored copy failed quick_check'],
+    ['the restored copy failed quick_check (failed)'],
   );
   assert.deepEqual(
     verifyDatabaseChain({ database: 'cflab', manifest, restore: { ...restore, foreignKeyViolations: 2 }, upload, stored }),
     ['the restored copy has 2 foreign-key violation(s)'],
   );
+});
+
+// A restore report that omits an integrity field is not evidence that it passed.
+test('restore evidence must state a passing quick_check and zero foreign-key violations', () => {
+  const manifest = { database: 'cflab', captured_at: CAPTURED, bytes: BYTES, sha256: SHA, stamp: STAMP };
+  const upload = { database: 'cflab', sha256: SHA, bytes: BYTES, keys: { sql: `d1/cflab/${CAPTURED.slice(0, 10)}/cflab-${STAMP}.sql`, manifest: manifestKey('cflab') } };
+  const stored = { database: 'cflab', status: 'fresh', captured_at: CAPTURED, sha256: SHA, key: manifestKey('cflab') };
+  const base = { database: 'cflab', ok: true, artifact_sha256: SHA, manifest: { sha256: SHA, captured_at: CAPTURED } };
+  const check = restore => verifyDatabaseChain({ database: 'cflab', manifest, restore, upload, stored });
+
+  assert.deepEqual(check({ ...base, quickCheck: 'ok', foreignKeyViolations: 0 }), []);
+  // Underscore spellings are accepted, because that is what a JSON artifact uses.
+  assert.deepEqual(check({ ...base, quick_check: 'ok', foreign_key_violations: 0 }), []);
+
+  assert.deepEqual(check({ ...base, foreignKeyViolations: 0 }), ['the restore report does not record a quick_check result']);
+  assert.deepEqual(check({ ...base, quickCheck: 'ok' }), ['the restore report does not record foreign-key violations']);
+  assert.deepEqual(check(base), [
+    'the restore report does not record a quick_check result',
+    'the restore report does not record foreign-key violations',
+  ]);
+  assert.deepEqual(check({ ...base, quickCheck: 'OK', foreignKeyViolations: 0 }), ['the restored copy failed quick_check (OK)']);
+  assert.deepEqual(check({ ...base, quickCheck: 'ok', foreignKeyViolations: '0' }), ['the restore report does not record foreign-key violations']);
+});
+
+// The full report must fail closed when the restore report omits either field.
+test('a run whose restore report omits integrity evidence is reported as unverified', () => {
+  const dir = workDir();
+  writeRun(dir);
+  const report = JSON.parse(readFileSync(join(dir, 'restore-cflab.json'), 'utf8'));
+  delete report.quickCheck;
+  delete report.foreignKeyViolations;
+  writeFileSync(join(dir, 'restore-cflab.json'), JSON.stringify(report));
+  const built = buildAttestation({ dir, now: NOW, workflow: WORKFLOW, revision: 'e2e18fe63aa2732b90dde5467c1519a46a5a4545' });
+  assert.equal(entry(built, 'cflab').verified, false);
+  assert.equal(entry(built, 'cflab').attempt, 'failed');
+  assert.match(built.problems.join(' '), /cflab: the restore report does not record a quick_check result/);
+  assert.match(built.problems.join(' '), /cflab: the restore report does not record foreign-key violations/);
+  // The other two databases are unaffected.
+  assert.equal(entry(built, 'cflab-analytics').verified, true);
 });
 
 test('the endpoint falls back to the default for unset, empty, and whitespace values', () => {

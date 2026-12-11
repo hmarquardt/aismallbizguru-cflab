@@ -94,10 +94,21 @@ export function verifyDatabaseChain({ database, manifest, restore, upload, skipp
   else {
     if (restore.ok !== true) broken.push(`the isolated restore recorded ok=${restore.ok}`);
     if (restore.database !== database) broken.push('the restore report is for another database');
+    // Both integrity checks must be stated and passing. A report that omits them is
+    // not evidence that they passed, so a missing field fails closed.
     const quickCheck = restore.quickCheck ?? restore.quick_check;
-    if (quickCheck !== undefined && quickCheck !== 'ok') broken.push('the restored copy failed quick_check');
-    const foreignKeys = Number(restore.foreignKeyViolations ?? restore.foreign_key_violations ?? 0);
-    if (foreignKeys !== 0) broken.push(`the restored copy has ${foreignKeys} foreign-key violation(s)`);
+    if (quickCheck !== 'ok') {
+      broken.push(quickCheck === undefined || quickCheck === null
+        ? 'the restore report does not record a quick_check result'
+        : `the restored copy failed quick_check (${String(quickCheck).slice(0, 40)})`);
+    }
+    const foreignKeyRaw = restore.foreignKeyViolations ?? restore.foreign_key_violations;
+    const foreignKeys = typeof foreignKeyRaw === 'number' ? foreignKeyRaw : Number.NaN;
+    if (!Number.isFinite(foreignKeys)) {
+      broken.push('the restore report does not record foreign-key violations');
+    } else if (foreignKeys !== 0) {
+      broken.push(`the restored copy has ${foreignKeys} foreign-key violation(s)`);
+    }
     if (manifest) {
       if (restore.artifact_sha256 !== manifest.sha256) broken.push('the restored artifact digest does not match the manifest');
       if (restore.manifest && restore.manifest.sha256 !== manifest.sha256) broken.push('the restore report carries a different manifest digest');

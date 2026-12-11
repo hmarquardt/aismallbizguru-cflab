@@ -125,12 +125,12 @@ staleness threshold). Nothing in the console schedules or triggers a job; the cr
 expressions stay in `wrangler.jsonc`.
 
 * Signals runs are read from `bs_collection_runs` (cron trigger only, newest ten).
-* A **partial** run is a success for liveness and a degradation for completeness, and
-  both facts are reported: `last_success_at` is the newest run that collected anything
-  (`ok` or `partial`), `last_complete_at` is the newest all-sources-`ok` run, and
-  `degraded` says the newest collecting run was partial. Counting only `ok` made a job
-  that had been degraded for eight days (one upstream source permanently unavailable)
-  look identical to a job that had never run.
+* Three different questions, three different fields: `last_attempt` is the newest recorded
+  run of any outcome, `last_productive_at` is the newest run that actually added
+  observations, and `last_complete_at` is the newest run where every source succeeded.
+  `degraded` says the newest attempt was partial. Collapsing these into one "last success"
+  made a job that had been degraded for eight days look identical to a job that had never
+  run.
 * Analytics maintenance records one row per run in `console_job_runs`
   (`migrations-analytics/0003_job_runs.sql`): job, start/finish, status, a small
   JSON summary (sites, purged, duration) and an error name. The write is best effort
@@ -151,9 +151,11 @@ expressions stay in `wrangler.jsonc`.
   * Jobs — no successful run recorded, last successful collection older than the
     threshold, last run partial (`3 of 5 source(s) collected`), last attempt failed,
     or history table unavailable;
-  * Backups — no attestation recorded (info), verification did not pass (error, naming
-    the databases), or the attestation is old while the backups were verified
-    (warning: stale telemetry, not a stale backup);
+  * Backups — four separate statements: no attestation recorded (info); the backups are
+    current but this verification attempt did not pass (warning); no verified D1 backup
+    inside 30 h, with the age of the newest evidence so a silent backup run is visible
+    (error, naming the databases); and the R2 file mirror, which is a separate workflow
+    job and is never implied by the D1 attestation;
   * Databases — a bound database that cannot be reached (error).
 
 ## Performance budget

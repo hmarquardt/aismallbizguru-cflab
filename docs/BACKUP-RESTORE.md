@@ -194,20 +194,41 @@ is gated by the repository variable `CFLAB_BACKUPS_ENABLED == 'true'`:
 4. `backup-status.mjs` — fails the run when any of the three databases has no backup
    younger than 30 hours.
 5. **Report the verified result to the Worker.** `report-attestation.mjs` reads the
-   run's own artifacts (manifests, restore reports, export failures) and POSTs one
-   bounded report to `POST /api/backup/attestation`, authenticated by the Worker
-   Secret `CFLAB_BACKUP_ATTESTATION_TOKEN`. This is how the operations Console can
-   attest backup freshness without the Worker ever holding a backup-bucket
-   credential (§5.2). The step is `if: always()` and `continue-on-error: true`, so a
-   reporting problem is a *telemetry* gap (the Console then shows a missing or stale
-   attestation) and never makes a healthy backup run red — and it is deliberately not
-   in the final gate, which still requires export, restore, upload, and freshness.
-   Ingestion is idempotent per workflow run and refuses a report older than the newest
-   stored one, so a retried or replayed delivery cannot move the attested state
-   backwards. The report records the run id, the commit revision, each database's
-   capture timestamp, digest, row count and isolated-restore outcome, the report
-   timestamp, and any problems; the Worker recomputes the verdict from those captures
-   instead of trusting the caller's claim.
+   run's own artifacts and POSTs one bounded report to
+   `POST /api/backup/attestation`, authenticated by the Worker Secret
+   `CFLAB_BACKUP_ATTESTATION_TOKEN`. This is how the operations Console can attest
+   backup freshness without the Worker ever holding a backup-bucket credential (§5.2).
+
+   A database is reported `verified` only when this run closes the whole loop for **one
+   artifact**, matched by digest and capture time at every step:
+
+   ```text
+   export manifest (digest, capture time, size)
+     -> isolated restore (ok, quick_check, 0 foreign-key violations, artifact digest)
+       -> R2 upload (digest, size, stored keys)
+         -> bucket read (backups/backup-status.json: fresh, same digest/capture time/key)
+   ```
+
+   Missing, unreadable, mismatched or contradictory evidence fails closed for that
+   database with the broken link named — including a missing upload report, a skipped
+   (`--verified-only`) upload, and a freshness check that failed as a whole. A failed
+   attempt over a stored backup that is still fresh is reported as exactly that
+   (`status: fresh`, `verified: false`, `attempt: failed`), so a failed run is never
+   described as stale backups.
+
+   The freshness step writes the machine-readable result to
+   `backups/backup-status.json` and still fails the run when a database is stale. The
+   report step is `if: always()` and `continue-on-error: true` and is deliberately
+   **not** in the final gate, which keeps requiring export, restore, upload and
+   freshness: a reporting problem is a *telemetry* gap (the Console then shows a missing
+   attestation), never a reason to call a healthy backup run failed.
+
+   Ingestion keys on `(workflow_run_id, workflow_run_attempt)` and refuses a report older
+   than the newest stored one **in the same statement that inserts**, so a duplicated or
+   concurrently delivered report is a no-op that returns the stored verdict, while a
+   genuine re-run can record corrected evidence. The canonical 30-hour window is enforced
+   server-side, and the verdict is recomputed with the same rule the Console reads, so a
+   record cannot assert its own success.
 6. **Independence with a failing aggregate status.** The four stages above (1–4) run with
    `continue-on-error` and `if: always()`, and each of them handles its databases
    independently: an export that fails for one database does not stop the other two,
@@ -405,7 +426,17 @@ account, follow §5.1 first.
    Worker Secret creates a new Worker version, so the next gated release reconciles it
    with `main`. Until it is set, the report step logs a `::warning::` and skips, the
    route answers `503 attestation_unconfigured`, and the Console honestly reports *no
-   attestation* rather than a false "fresh". Verify with a manual run:
+   attestation* rather than a false "fresh".
+
+   The full, value-safe procedure (generate into a `0600` file, feed both `gh` and
+   `wrangler` from it, delete it, then verify names only) is
+   [PRODUCTION-HEALTH-2026-12-11.md §6.1](PRODUCTION-HEALTH-2026-12-11.md).
+
+   `CFLAB_ATTESTATION_URL` is optional: unset, empty, and whitespace-only all mean the
+   documented production route. Any other value must be HTTPS, on
+   `cflab.aismallbizguru.com`, on `/api/backup/attestation`, with no credentials, no
+   explicit port and no query or fragment — otherwise the step refuses to send the token
+   at all and says why. Verify with a manual run:
 
    ```sh
    gh workflow run backup.yml
@@ -828,7 +859,7 @@ separate, deliberate task, not a side effect of this phase.
 | Signal | Where | Failure mode |
 | --- | --- | --- |
 | Backup freshness (≤ 30 h) | `backup-status.mjs` in the daily workflow, covering `cflab`, `cflab-analytics`, and `cflab-bitcoin-signals` | red workflow run; the report names the stale or missing database and its age |
-| Backup attestation in the Console | `bs_backup_attestations` (written by the workflow's report step), falling back to the administrator-recorded `bs_backup_checks` | the Console System tab and overview show "no attestation", "verification did not pass" (naming the databases), or "attestation older than 30 h — stale telemetry, not a stale backup" |
+| Backup attestation in the Console | `bs_backup_attestations` (written by the workflow's report step), falling back to the administrator-recorded `bs_backup_checks` | four separate statements: *D1 verification* (`ok`: every database proved restore → upload → stored object), *backups current* (`durable`: a stored capture inside 30 h), *telemetry age* ("No verified D1 backup inside 30 h … the backup run may not be reporting"), and *R2 file mirror* (reported separately, never implied) |
 | Restore proof on every run | `restore-verify.mjs` step | the run stops uploading that database, so a broken export never becomes a stored backup |
 | Per-stage outcome | the workflow summary table plus the final gate step | a stage that did not succeed fails the run, even though the other stages kept going |
 | Statement size in the dump | `statement_budget_bytes` / `max_statement_bytes` / `large_value_count` in the manifest, plus the `NOTE` lines in the export log | a value that needs chunking is visible before it becomes a problem; a statement near the ceiling is a warning that a schema or a data shape changed |

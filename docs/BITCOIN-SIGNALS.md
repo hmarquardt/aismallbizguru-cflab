@@ -138,6 +138,14 @@ The stored `error_code` is unchanged; the class is derived on read
 (`classifySourceError` in `src/bitcoin-signals/sources.ts`) and shown in the Console
 warning and the Settings table.
 
+**Intermittent is not permanent.** Each source also carries a bounded failure pattern over
+its last twelve attempts (`recent_attempts`, `recent_failures`, `failure_pattern`).
+`persistent` means every recent attempt failed; anything less is `intermittent`, and a
+single failed attempt is given no pattern at all. The Console warning therefore reads
+`okx (provider rate limit; intermittent: 5 of 12 recent attempts failed)` and
+`kraken-futures (upstream unavailable; all 12 recent attempts failed)`, so a provider that
+fails some of the time is never described as broken.
+
 **Retry policy.** A `429` or `503` that carries a numeric `Retry-After` of five seconds
 or less is honoured exactly once — the provider stated when to come back. A longer or
 unstated delay, an HTTP-date, or any other status is reported immediately rather than

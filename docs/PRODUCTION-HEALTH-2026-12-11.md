@@ -18,12 +18,12 @@ end need the account owner.
 | --- | --- | --- | --- |
 | Deployment drift | Both Workers on `e2e18fe`, exactly `main` | — | Unchanged; `verify-drift.mjs` still the check |
 | Production read-only verification | 12 primary + 10 analytics checks pass | — | Unchanged |
-| Bitcoin Signals hourly collection | Running every hour, `partial` every hour since 2026-12-03T04:07Z, never `ok` | 2 of 5 sources permanently degraded | Running; `partial` is now reported as **degraded** with `3 of 5 source(s) collected` instead of "no successful run recorded" |
+| Bitcoin Signals hourly collection | Running every hour, `partial` every hour since 2026-12-03T04:07Z, never `ok` | One source failing persistently, two failing intermittently | Running; `partial` is now reported as **degraded** with `3 of 5 source(s) collected`, and each warning states whether the failure is intermittent or persistent |
 | `okx` (hourly) | 626 × `http_429` since 2026-10-26; 500 successes; intermittent (last failure 2026-12-11T20:07Z, recovered at 21:07Z) | Provider rate limit on this Worker's egress (the same endpoints answer HTTP 200 from an ordinary network) | Same upstream condition; now classified `rate_limited`, and a short `Retry-After` is honoured exactly once |
 | `kraken-futures` (hourly) | 210 × `http_526` since 2026-11-13; **0 successes since 2026-12-03T07:07Z** | Upstream edge TLS failure at the provider (HTTP 526) | Same upstream condition; now classified `upstream_unavailable` and named in one console warning |
 | `mempool-space` (hourly) | 323 × `network` (transport) and 30 × `shape` (`latest` is not a JSON object); intermittent (~45 % of runs) | Mixed: partial upstream availability plus an intermittently non-object payload | Same conditions; now classified separately (`upstream_unavailable` / `payload_changed`) |
 | Other sources | `kraken-spot` 1124/1125, `coinbase-spot` 1123/1125, `coingecko-treasury` 47/49 | — | Unchanged |
-| Job-level indicator | Hourly job: `last_success_at: null`, warning "No successful run recorded", for eight days of successful collection | Only `ok` counted as success | `last_success_at` = newest collecting run, `last_complete_at` = newest all-`ok` run, `degraded: true` with the collected count |
+| Job-level indicator | Hourly job reported no success for eight days while adding 2-9 observations every hour | Only `ok` counted as success | Three distinct columns: `last_attempt` (what ran), `last_productive_at` (when data last arrived), `last_complete_at` (when every source last succeeded) |
 | Console warnings | Two generic Signals warnings ("N failing", "N stale"), no source names or cause | — | One consolidated warning naming each source and its class |
 | Backup freshness (direct, read-only) | All three databases **fresh**, 16.9 h old, from run 48708104487 (2026-12-11T03:45Z) | — | Unchanged — the backups were never stale |
 | Backup attestation in the Console | Newest record: **2026-10-26T14:37:52Z** (≈ 1,100 h old) → "attestation older than 30 h" | The workflow had no way to report; only a manual paste existed, and it stopped in October | The workflow reports its verified result automatically; the Console reads it, and the manual path is kept as the recovery option |
@@ -83,14 +83,24 @@ life), so for eight days the Console said **"No successful run recorded"** for a
 was adding 2–9 observations every hour, and the job card could not distinguish "one
 upstream source is unavailable" from "collection is dead".
 
-Fix: `last_success_at` is the newest run that collected anything (`ok` or `partial`),
-`last_complete_at` is the newest all-sources-`ok` run, `degraded` marks the partial case,
-and the warning reads `Last run was partial: 3 of 5 source(s) collected`. A run that
-produced nothing at all is still `failed`, so a total outage cannot hide.
+Fix: three separate questions with three separate answers —
+`last_attempt` (what ran last, any outcome), `last_productive_at` (the newest run that
+actually added observations), and `last_complete_at` (the newest run where every source
+succeeded). `degraded` marks a partial newest attempt, and the warning reads
+`Last run was partial: 3 of 5 source(s) collected`. A run that produced nothing at all is
+still `failed`, so a total outage cannot hide.
 
-Related fix in the same path: a source that returned `empty` (answered, had nothing to
-record) was counted in `sources_failed` and made the run `partial`. An empty source is not
-a failure; only a real failure degrades the run now.
+Related fixes in the same path:
+
+* a source that returned `empty` (answered, had nothing to record) was counted in
+  `sources_failed` and made the run `partial`. An empty source is not a failure.
+* each source now also carries a bounded failure pattern
+  (`recent_attempts`, `recent_failures`, `failure_pattern`). `persistent` means every
+  recent attempt failed; anything less is `intermittent`. The console warning therefore
+  reads `okx (provider rate limit; intermittent: 5 of 12 recent attempts failed)` and
+  `kraken-futures (upstream unavailable; all 12 recent attempts failed)` — an
+  intermittently failing provider is never described as permanently broken, and a single
+  failed attempt is not given a pattern at all.
 
 ### 2.5 The backup attestation could not be updated by the thing that verifies backups
 
@@ -160,16 +170,18 @@ Properties:
 
 ## 4. Operational resilience (what changed about monitoring)
 
-The Console now separates six conditions that previously collapsed into two or three
+The Console now separates seven conditions that previously collapsed into two or three
 generic warnings:
 
 | Condition | Signal |
 | --- | --- |
-| Upstream source degradation | Source class (`provider rate limit`, `upstream unavailable`, `unexpected payload`) with the source named |
-| Collector execution failure | Run status `failed`, plus a job warning naming the failed attempt |
-| Missing observations | Sources with no success inside three intervals, listed by name |
-| Stale operational telemetry | "Backup telemetry is stale, not the backups" |
-| Actual backup failure | "The last recorded backup verification did not pass", naming the databases |
+| Upstream source degradation | Source class (`provider rate limit`, `upstream unavailable`, `unexpected payload`) with the source named, plus whether the failure is `intermittent` or `persistent` over the recent window |
+| Collector execution failure | Run status `failed` on the last attempt, plus a job warning naming it |
+| Missing observations | Sources with no success inside three intervals, listed by name; the job's own `last_productive_at` answers "is data still arriving" |
+| D1 backup verification | `ok` = every database proved restore → upload → stored object for this run; the per-database rows name what was not proven |
+| Durable backup freshness | `durable` = every database has a stored capture inside 30h, whether or not this attempt could re-prove it. A failed attempt over current backups is a **warning**, not an error |
+| Stale or missing telemetry | No attestation, or evidence older than the window: "No verified D1 backup inside 30h … the backup run may not be reporting" |
+| R2 file mirror | Reported separately and never implied by the D1 attestation |
 | Deployment drift | `verify-drift.mjs` in CI and at release (unchanged; a Worker cannot see its sibling) |
 
 No new infrastructure, no paid service, no second scheduler: every signal comes from a
@@ -188,23 +200,142 @@ table the Worker already binds, or from the workflow's existing artifacts.
 | Attestation state | Read-only `SELECT` over `bs_backup_checks` gives one row, 2026-10-26T14:37:52Z |
 | UI change | Playwright Chromium, seven viewports, both changed views: 0 px horizontal overflow, screenshots inspected at 1920, 1280, 768 and 390 |
 
-## 6. What is still outstanding (operator actions)
+## 6. Operator runbook
 
-1. **Merge through the gated pipeline.** Leave `CLOUDFLARE_DEPLOY_ENABLED` exactly as
-   found. The change ships as code; the Signals migration `0002` is additive
-   (`CREATE TABLE` / `CREATE INDEX`) and the pipeline's migration gate classifies it.
-2. **Provision `CFLAB_BACKUP_ATTESTATION_TOKEN`** twice (GitHub secret and Worker Secret,
-   same value). This is a credential write, so it is deliberately not done here. Until
-   then the automatic path stays off and the Console keeps reporting a missing
-   attestation — accurately, but without the benefit of this fix. Steps:
-   [BACKUP-RESTORE.md section 5.4](BACKUP-RESTORE.md).
-3. **Run the gated remote restore drill** (`mode=execute`, `confirm=RESTORE-DRILL`,
-   `database=all`). `mode=prepare` has passed (run 48575328084); `mode=execute` creates
-   temporary billable databases and is the only way to prove that the chunked appends
-   restore through D1's real import path. Still outstanding from the 2026-12-10 incident.
-4. **Acknowledged upstream degradation**: `kraken-futures` (provider edge, HTTP 526),
-   `okx` (provider rate limit), `mempool-space` (intermittent transport and payload).
-   These are now monitored, classified, and visible; they cannot be fixed from this
-   repository without bypassing a provider's own controls.
+Everything below is an operator action. This remediation pass merged nothing, deployed
+nothing, created no credentials and created no billable resources.
 
-| Migrations | All 16 primary migrations applied (`0016_publishing.sql` newest) | — | One new additive Signals migration |
+### 6.1 Generate and provision the attestation secret without exposing its value
+
+The same value must exist twice: as a GitHub secret (so the workflow can send) and as a
+Worker Secret (so the Worker can check). Generate it once, never echo it, and never put it
+in a command line that lands in shell history.
+
+```sh
+# 1. Generate into a private temporary file (0600), never onto the terminal.
+umask 077
+openssl rand -hex 32 > "$HOME/.cflab-attestation-token"
+wc -c < "$HOME/.cflab-attestation-token"      # 64 (hex characters) + newline
+
+# 2. Store it as the GitHub secret, reading from the file.
+gh secret set CFLAB_BACKUP_ATTESTATION_TOKEN --repo hmarquardt/aismallbizguru-cflab \
+  < "$HOME/.cflab-attestation-token"
+
+# 3. Store the same value as the Worker Secret. A new Worker Secret creates a new Worker
+#    version, so this is followed by a normal gated release (6.2).
+npx wrangler secret put CFLAB_BACKUP_ATTESTATION_TOKEN --config wrangler.jsonc \
+  < "$HOME/.cflab-attestation-token"
+
+# 4. Remove the local copy and confirm neither side can echo it.
+rm -P "$HOME/.cflab-attestation-token"
+gh secret list --repo hmarquardt/aismallbizguru-cflab | grep CFLAB_BACKUP_ATTESTATION_TOKEN
+npx wrangler secret list --config wrangler.jsonc | grep CFLAB_BACKUP_ATTESTATION_TOKEN
+```
+
+`wrangler secret list` prints names only. If a value is ever exposed, rotate it: generate a
+new one, repeat steps 2–3, and the previous value stops authenticating immediately.
+
+Leave `CFLAB_ATTESTATION_URL` **unset** unless the origin changes; unset and empty both mean
+the documented production route.
+
+### 6.2 Merge and deploy through the gated pipeline
+
+1. Confirm the gate is exactly as you want it, and leave it as you found it:
+   `gh variable list --repo hmarquardt/aismallbizguru-cflab | grep CLOUDFLARE_DEPLOY_ENABLED`.
+2. Merge PR #12 into `main` (squash or merge commit — the pipeline releases whatever is on
+   `main`).
+3. Watch `validate` then `deploy production` in
+   `.github/workflows/ci.yml`. The migration gate must classify
+   `migrations-bitcoin-signals/0002_backup_attestations.sql` as `additive-safe` and apply
+   it to `cflab-bitcoin-signals`; the deploy job then publishes both Workers.
+4. The release is complete only when both Workers report the merged commit:
+   `node scripts/verify-production.mjs --service all --revision <sha>` and
+   `node scripts/verify-drift.mjs` both pass.
+
+### 6.3 Run an authorised backup workflow and verify the authenticated attestation
+
+```sh
+gh workflow run backup.yml --repo hmarquardt/aismallbizguru-cflab
+gh run watch "$(gh run list --workflow=backup.yml --limit 1 --json databaseId -q '.[0].databaseId')"
+
+# The report step must say it recorded, not that it skipped.
+gh run view --log --job "$(gh run list --workflow=backup.yml --limit 1 --json databaseId -q '.[0].databaseId')" \
+  | grep -i attestation
+```
+
+Expected in the log: `report: cflab=fresh cflab-analytics=fresh cflab-bitcoin-signals=fresh`
+and `attestation: HTTP 201 {..."recorded":true...}`. A `::warning::Backup attestation not
+reported` annotation means the secret is absent; a `503 attestation_unconfigured` means the
+Worker Secret is absent; a `401` means the two values differ; a `409` means the Worker
+already holds newer evidence (not an error).
+
+Then confirm what production actually stored (read-only):
+
+```sh
+npx wrangler d1 execute BTC_SIGNALS --remote --config wrangler.jsonc --command \
+  "SELECT workflow_run_id, workflow_run_attempt, git_revision, checked_at, ok, durable, attempt_outcome, freshness_ok FROM bs_backup_attestations ORDER BY checked_at DESC LIMIT 3"
+```
+
+And confirm the dashboards agree: sign in as an administrator, open `/` → **System**
+(`D1 verification`, `Backups current`, `Latest attempt`, the per-database rows, and the
+separate `R2 file mirror` line) and `/bitcoin-signals` → **Settings** → **Backup status**.
+The overview must not show a backup warning when `ok` and `durable` are both true.
+
+### 6.4 Execute the approved remote restore drill against temporary databases
+
+This creates temporary, billable D1 databases and tears them down; it is the only proof
+that the 2026-12-10 chunked appends restore through D1's real import path.
+
+```sh
+# Prepare first: downloads, verifies and restores the newest artifacts locally, creating nothing.
+gh workflow run restore-drill.yml -f mode=prepare -f database=all
+
+# Then the authorised execution, with the explicit confirmation token.
+gh workflow run restore-drill.yml -f mode=execute -f confirm=RESTORE-DRILL -f database=all
+gh run view --log | grep -E 'restored|row hash|quick_check|foreign' | head -40
+```
+
+Requirements: `CFLAB_RESTORE_D1_TOKEN` (D1 Write) is present, and the run prints the
+teardown commands for its temporary databases (`wrangler d1 delete <temp>
+--skip-confirmation`). Run the drill against the stamp the backup run produced. Never
+point it at a production database: `restore-verify.mjs` refuses production names and ids.
+
+### 6.5 Verify both revisions and the dashboard postconditions
+
+```sh
+curl -s https://cflab.aismallbizguru.com/api/version
+curl -s https://analytics.aismallbizguru.com/api/version
+node scripts/verify-production.mjs --service all
+node scripts/verify-drift.mjs
+node scripts/backup/backup-status.mjs --max-age-hours 30 --json   # read-only, backup credentials
+```
+
+Checklist before calling the incident closed:
+
+- [ ] both `/api/version` responses report the merged `main` commit, and `verify-drift.mjs` says `in-sync`
+- [ ] `verify-production.mjs --service all` passes every check on both origins
+- [ ] `bs_backup_attestations` holds a row for the run with `ok=1`, `durable=1`, `attempt_outcome='complete'`, `freshness_ok=1`
+- [ ] the Console overview shows **no** backup warning and the System tab shows `3 of 3 proven`
+- [ ] the Bitcoin Signals job card shows `Last data added` and `fully successful` separately, and the hourly job no longer claims it never succeeded
+- [ ] the Signals warning still names `kraken-futures` as `persistent` and `okx`/`mempool-space` as `intermittent` if that is still true — those are upstream conditions, not regressions
+- [ ] the restore drill's temporary databases are deleted
+
+## 7. Review remediation (PR 12)
+
+Independent review of PR #12 raised six findings. Each is addressed in a forward commit on
+the same branch (no force-push); the regression tests named below reproduce the finding.
+
+| Finding | Change | Regression coverage |
+| --- | --- | --- |
+| 1. Attestation must prove durable storage | `report-attestation.mjs` now requires a closed loop for one artifact: manifest → isolated restore (ok, `quick_check`, zero FK violations, digest) → upload record (digest, size, stored keys) → bucket read (`backup-status.json`, same digest/capture time/manifest key). The workflow writes that JSON in the freshness step and keeps its exit code. Missing/malformed/contradictory evidence fails closed; a failed attempt over a still-fresh stored backup is reported as `fresh`+`verified:false`+`attempt:failed` | `test/backup/attestation-report.test.mjs`: upload failure, partial upload, missing upload report, mismatched digest, mismatched capture time/key, failed restore, failed freshness check, failed-attempt-over-fresh-stored-backup |
+| 2. Strict verification semantics | `verified === true` (not “not false”) plus digest, size, row count and a confirmed stored object are required; the canonical 30-hour window is enforced server-side (a report may not widen it); the write path and the read path share `evaluateEntry`, so their verdicts agree by construction; legacy administrator evidence keeps its weaker, separately labelled semantics | `test/backup/attestation.test.ts`: strict verification, integrity metadata, canonical window, verdict agreement at four ages, legacy labelling and expiry |
+| 3. Production endpoint configuration | `resolveAttestationUrl` treats unset/empty/whitespace as the documented default and otherwise requires HTTPS, the trusted host, the exact attestation path, no credentials, no explicit port, no query/fragment; `deliverAttestation` sends one POST with `redirect: 'error'` and refuses a 3xx | `test/backup/attestation-report.test.mjs`: unset/empty/whitespace, seven rejected forms, redirect refusal, 401/503 handling |
+| 4. Retry and replay handling | `(workflow_run_id, workflow_run_attempt)` is the identity and uniqueness key; a re-run may record corrected evidence; ordering and idempotency are one atomic statement; a duplicate answers with the *stored* verdict | `test/backup/attestation.test.ts`: duplicate, concurrent duplicates, out-of-order attempt, replayed run, corrected re-run |
+| 5. Operational semantics | Jobs expose `last_attempt` / `last_productive_at` / `last_complete_at` separately; sources carry a bounded `failure_pattern` so intermittent failures are never called permanent; D1 verification, durable freshness, telemetry age and R2 mirroring are four separate statements | `test/console/api.test.ts`: three timestamps, non-productive partial run, intermittent vs persistent wording, failed-attempt-over-current-backups, aged-out evidence, mirror separation |
+| 6. Verification and release preparation | Full suite, all three local migrations, both builds, migration-gate classification, and a real-browser pass at seven viewports; this runbook | CI `validate` on the branch; `npm run check`, `npm run build`, `npm run build:analytics`, Playwright matrix |
+
+### Acknowledged upstream conditions (not remediable here)
+
+`kraken-futures` (provider edge, HTTP 526), `okx` (provider rate limit) and
+`mempool-space` (intermittent transport and payload) are monitored, classified, and visible.
+They cannot be fixed from this repository without bypassing a provider's own controls.

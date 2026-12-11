@@ -65,11 +65,16 @@ commands are in [DEPLOYMENT.md](docs/DEPLOYMENT.md).
   `POST /api/backup/attestation`, authenticated by the Worker Secret
   `CFLAB_BACKUP_ATTESTATION_TOKEN`. That token exists **only** so the Console can read a
   result the workflow already produced: it grants no bucket access, and the Worker must
-  never be given the backup-bucket credentials to support dashboard reporting. Ingestion
-  is idempotent per workflow run, refuses a report older than the newest stored one, and
-  recomputes freshness from each database's own capture timestamp rather than trusting a
-  claimed verdict. An unset token degrades to "no attestation" (honest), never to a false
-  "fresh" ([PRODUCTION-HEALTH-2026-12-11.md](docs/PRODUCTION-HEALTH-2026-12-11.md)).
+  never be given the backup-bucket credentials to support dashboard reporting. A database
+  counts as verified only when one artifact is matched by digest and capture time across
+  the export manifest, the isolated restore, the R2 upload record, and the bucket read;
+  `verified === true` plus integrity metadata is required, and the canonical 30-hour window
+  is enforced server-side. Ingestion is keyed by `(workflow_run_id, workflow_run_attempt)`
+  and refuses a report older than the newest stored one in the same statement that inserts,
+  so a retry is a no-op that returns the stored verdict and a replay cannot move the
+  attested state backwards. An unset token degrades to "no attestation" (honest), never to
+  a false "fresh"
+  ([PRODUCTION-HEALTH-2026-12-11.md](docs/PRODUCTION-HEALTH-2026-12-11.md)).
 
 ## Release completion and partial-deployment recovery (required)
 

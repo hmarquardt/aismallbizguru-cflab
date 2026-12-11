@@ -158,14 +158,23 @@ function buildOverview(input: OverviewInputs): ConsoleOverview {
     if (!database.reachable) warnings.push({ severity: 'error', area: 'database', message: `${database.label} is not reachable` });
   }
   // One consolidated warning per area instead of one per symptom: an operator
-  // needs to know *which* sources are failing and *whose* problem it is, and a
-  // source that failed and then went stale is one condition, not two alerts.
+  // needs to know *which* sources are failing, *whose* problem it is, and whether
+  // the failure is persistent or intermittent. A provider that fails every so
+  // often is never described as permanently broken.
   const enabled = signalsCollection.sources.filter(source => source.active && source.cadence !== 'curated');
   const failing = enabled.filter(source => source.error_class);
   const stale = enabled.filter(source => !source.healthy);
   if (failing.length || stale.length) {
     const named = (list: typeof enabled) => list
-      .map(source => source.error_class_label ? `${source.source_id} (${source.error_class_label})` : source.source_id)
+      .map(source => {
+        const shape = source.failure_pattern === 'persistent'
+          ? `all ${source.recent_attempts} recent attempts failed`
+          : source.failure_pattern === 'intermittent'
+            ? `intermittent: ${source.recent_failures} of ${source.recent_attempts} recent attempts failed`
+            : '';
+        const details = [source.error_class_label, shape].filter(Boolean).join('; ');
+        return details ? `${source.source_id} (${details})` : source.source_id;
+      })
       .join(', ');
     const parts: string[] = [];
     if (failing.length) parts.push(`${failing.length} of ${enabled.length} source(s) failing: ${named(failing)}`);
@@ -177,14 +186,25 @@ function buildOverview(input: OverviewInputs): ConsoleOverview {
   for (const job of jobs) {
     for (const message of job.warnings) warnings.push({ severity: 'warning', area: 'jobs', message: `${job.name}: ${message}` });
   }
-  // "The backups failed" and "nobody told the Console about the backups" are
-  // different problems with different fixes, so they are reported separately.
+  // Four different situations, four different messages. "The verification failed"
+  // and "nobody told the Console about the backups" must never be conflated, and a
+  // failed attempt must not be reported as stale backups when the stored copies are
+  // still fresh.
   if (!backup.recorded) {
     warnings.push({ severity: 'info', area: 'backup', message: 'No backup attestation has been recorded yet' });
+  } else if (backup.ok === false && backup.durable) {
+    warnings.push({
+      severity: 'warning', area: 'backup',
+      message: `The backups are current, but the latest verification attempt did not pass: ${backup.note}`,
+    });
   } else if (backup.ok === false) {
+    // The evidence is older than the window AND the captures it describes are too
+    // old: the backups themselves are stale. Say so, and give the operator the age
+    // of the newest evidence so "the job stopped reporting" is visible as well.
     warnings.push({
       severity: 'error', area: 'backup',
-      message: `The last recorded backup verification did not pass: ${backup.note}`,
+      message: `No verified D1 backup inside ${backup.max_age_hours}h: ${backup.note}`
+        + (backup.stale ? ` The newest evidence is ${backup.age_hours}h old, so the backup run may not be reporting.` : ''),
     });
   } else if (backup.stale) {
     warnings.push({
@@ -209,7 +229,7 @@ function buildOverview(input: OverviewInputs): ConsoleOverview {
     activity.push({
       at: backup.checked_at, area: 'Backups', status: backup.ok ? 'ok' : 'failed',
       summary: backup.evidence === 'workflow'
-        ? `Verified backup run ${backup.workflow?.run_id ?? 'unknown'} at ${backup.workflow?.revision.slice(0, 12) ?? 'unknown'}: ${fresh} of ${backup.databases.length} databases fresh`
+        ? `D1 backup run ${backup.workflow?.run_id ?? 'unknown'}${Number(backup.workflow?.run_attempt ?? 1) > 1 ? ` (attempt ${backup.workflow?.run_attempt})` : ''} at ${backup.workflow?.revision.slice(0, 12) ?? 'unknown'}: ${fresh} of ${backup.databases.length} databases fresh`
         : `Administrator-recorded backup verification: ${fresh} of ${backup.databases.length} databases fresh`,
     });
   }

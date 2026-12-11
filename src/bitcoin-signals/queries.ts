@@ -85,6 +85,9 @@ export async function historyPoints(db: D1Database, series: string, venue: strin
   return points.reverse();
 }
 
+/** How many recent per-source attempts the failure pattern is derived from. */
+export const SOURCE_PATTERN_WINDOW = 12;
+
 export interface CollectionSourceView {
   source_id: string;
   name: string;
@@ -97,6 +100,14 @@ export interface CollectionSourceView {
   /** Plain-language class of the last error, so an operator knows whose problem it is. */
   error_class: SourceErrorClass | null;
   error_class_label: string | null;
+  /** Attempts and failures over the recent window the pattern is derived from. */
+  recent_attempts: number;
+  recent_failures: number;
+  /**
+   * `persistent` only when every recent attempt failed. An intermittently failing
+   * provider must never be described as permanently broken.
+   */
+  failure_pattern: 'none' | 'intermittent' | 'persistent' | null;
   healthy: boolean;
   active: boolean;
   disabled_reason: string | null;
@@ -130,6 +141,20 @@ export async function collectionView(db: D1Database, now = new Date()): Promise<
        (SELECT status FROM bs_source_runs r WHERE r.source_id = s.id ORDER BY r.started_at DESC LIMIT 1) AS last_status
      FROM bs_sources s ORDER BY s.id`)
     .all<{ id: string; name: string; cadence: string; default_tier: string; active: number; last_ok_at: string | null; last_error_code: string | null; last_error_at: string | null; last_status: string | null }>();
+  // Failure pattern per source, over a bounded recent window. "Persistent" means
+  // every recent attempt failed; anything less is intermittent, and an unexplained
+  // intermittent provider is never presented as permanently broken.
+  const recent = await db.prepare(
+    'SELECT source_id, status FROM bs_source_runs ORDER BY started_at DESC LIMIT 240')
+    .all<{ source_id: string; status: string }>();
+  const pattern = new Map<string, { attempts: number; failures: number }>();
+  for (const row of recent.results) {
+    const entry = pattern.get(row.source_id) ?? { attempts: 0, failures: 0 };
+    if (entry.attempts >= SOURCE_PATTERN_WINDOW) continue;
+    entry.attempts += 1;
+    if (row.status !== 'ok' && row.status !== 'empty') entry.failures += 1;
+    pattern.set(row.source_id, entry);
+  }
   const views: CollectionSourceView[] = [];
   let failing = 0;
   let stale = 0;
@@ -138,11 +163,12 @@ export async function collectionView(db: D1Database, now = new Date()): Promise<
     if (!isSourceEnabled(source.id) || source.active !== 1) {
       views.push({ source_id: source.id, name: source.name, cadence: source.cadence, tier: source.default_tier,
         active: false, disabled_reason: !isSourceEnabled(source.id) ? policy?.reason ?? 'Source not approved' : 'Source disabled in registry', healthy: false,
-        last_ok_at: null, age_hours: null, last_error_code: null, last_error_at: null, error_class: null, error_class_label: null });
+        last_ok_at: null, age_hours: null, last_error_code: null, last_error_at: null, error_class: null, error_class_label: null,
+        recent_attempts: 0, recent_failures: 0, failure_pattern: null });
       continue;
     }
     if (source.cadence === 'curated') {
-      views.push({ source_id: source.id, name: source.name, cadence: source.cadence, tier: source.default_tier, last_ok_at: null, age_hours: null, last_error_code: null, last_error_at: null, error_class: null, error_class_label: null, healthy: true, active: true, disabled_reason: null });
+      views.push({ source_id: source.id, name: source.name, cadence: source.cadence, tier: source.default_tier, last_ok_at: null, age_hours: null, last_error_code: null, last_error_at: null, error_class: null, error_class_label: null, recent_attempts: 0, recent_failures: 0, failure_pattern: null, healthy: true, active: true, disabled_reason: null });
       continue;
     }
     const age = source.last_ok_at ? ageHours(source.last_ok_at, now) : null;
@@ -152,6 +178,14 @@ export async function collectionView(db: D1Database, now = new Date()): Promise<
     const failed = source.last_status === 'failed';
     if (failed) failing += 1;
     const errorClass = failed ? classifySourceError(source.last_error_code) : null;
+    const window = pattern.get(source.id) ?? { attempts: 0, failures: 0 };
+    // A pattern needs enough history to be called one. One failed attempt is a
+    // failure, not "persistent", and it is not "intermittent" either.
+    const failurePattern: CollectionSourceView['failure_pattern'] = window.attempts === 0 || window.failures === 0
+      ? window.attempts === 0 ? null : 'none'
+      : window.failures === window.attempts
+        ? (window.attempts >= 3 ? 'persistent' : null)
+        : 'intermittent';
     views.push({
       source_id: source.id, name: source.name, cadence: source.cadence, tier: source.default_tier,
       last_ok_at: source.last_ok_at, age_hours: age,
@@ -159,6 +193,9 @@ export async function collectionView(db: D1Database, now = new Date()): Promise<
       last_error_at: failed ? source.last_error_at : null,
       error_class: errorClass,
       error_class_label: errorClass ? SOURCE_ERROR_CLASS_LABEL[errorClass] : null,
+      recent_attempts: window.attempts,
+      recent_failures: window.failures,
+      failure_pattern: failurePattern,
       healthy,
       active: true, disabled_reason: null,
     });

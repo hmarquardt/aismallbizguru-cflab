@@ -86,12 +86,14 @@ function settingsPayload() {
     alerts: [],
     backup: {
       recorded: true, checked_at: NOW, age_hours: 4, ok: true, max_age_hours: 30,
-      source: 'production backups', evidence: 'workflow', partial: false, stale: false,
+      source: 'production backups', evidence: 'workflow', legacy: false, partial: false, stale: false,
+      durable: true, attempt_outcome: 'complete', attempt_failed: [], freshness_ok: true,
+      mirror: { reported: false, note: 'R2 file mirroring is a separate workflow job; this D1 attestation never implies file-bucket health.' },
       workflow: { run_id: '48708104487', name: 'production backups', ref: 'refs/heads/main', event: 'schedule', revision: 'e2e18fe63aa2732b90dde5467c1519a46a5a4545' },
       databases: [
-        { database: 'cflab', status: 'fresh', captured_at: NOW, age_hours: 4, bytes: 20043624, rows: 4945, sha256: null, verified: true, note: null },
-        { database: 'cflab-analytics', status: 'fresh', captured_at: NOW, age_hours: 4, bytes: 4116253, rows: 11234, sha256: null, verified: true, note: null },
-        { database: 'cflab-bitcoin-signals', status: 'fresh', captured_at: NOW, age_hours: 4, bytes: 9972712, rows: 19161, sha256: null, verified: true, note: null },
+        { database: 'cflab', status: 'fresh', captured_at: NOW, age_hours: 4, bytes: 20043624, rows: 4945, sha256: null, verified: true, stored: true, attempt: 'verified', note: null },
+        { database: 'cflab-analytics', status: 'fresh', captured_at: NOW, age_hours: 4, bytes: 4116253, rows: 11234, sha256: null, verified: true, stored: true, attempt: 'verified', note: null },
+        { database: 'cflab-bitcoin-signals', status: 'fresh', captured_at: NOW, age_hours: 4, bytes: 9972712, rows: 19161, sha256: null, verified: true, stored: true, attempt: 'verified', note: null },
       ],
       missing: [], problems: [], note: 'All three databases have a capture inside 30h with a passing isolated restore.',
     },
@@ -297,7 +299,9 @@ test('shows storage, collection health, alerts, and backup status in settings', 
     assert.ok(app.document.getElementById('settings-storage').textContent.includes('120'), 'observation count');
     assert.ok(app.document.getElementById('settings-collection').textContent.includes('okx'));
     assert.ok(app.document.getElementById('settings-collection').textContent.includes('fresh'));
-    assert.ok(app.document.getElementById('settings-backup').textContent.includes('verified fresh'));
+    assert.ok(app.document.getElementById('settings-backup').textContent.includes('D1 verification'));
+    assert.ok(app.document.getElementById('settings-backup').textContent.includes('verified'));
+    assert.ok(app.document.getElementById('settings-backup').textContent.includes('Backups current'));
     assert.ok(app.document.getElementById('settings-backup').textContent.includes('cflab-bitcoin-signals'));
     // The automatic path names the workflow run and revision that produced the
     // evidence, so an operator can find the run instead of guessing.

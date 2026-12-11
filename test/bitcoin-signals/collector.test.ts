@@ -2,7 +2,7 @@ import { env } from 'cloudflare:workers';
 import { applyD1Migrations } from 'cloudflare:test';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Bindings } from '../../src/types';
-import { jobForCron, runCollectionJob, validateObservation } from '../../src/bitcoin-signals/collector';
+import { aggregateOutcomes, jobForCron, runCollectionJob, validateObservation } from '../../src/bitcoin-signals/collector';
 import { evaluateAlerts, readSettings } from '../../src/bitcoin-signals/alerts';
 import { COLLECTORS } from '../../src/bitcoin-signals/sources';
 
@@ -405,5 +405,40 @@ describe('alerts', () => {
     const settings = await readSettings(bindings.BTC_SIGNALS);
     expect(settings.notifications).toEqual({ enabled: false, email_to: '' });
     expect(settings.rules.funding_threshold_bps_8h).toBe(5);
+  });
+});
+
+describe('run-level status distinguishes partial collection from failure', () => {
+  const outcome = (source_id: string, status: 'ok' | 'failed' | 'empty'): { source_id: string; status: 'ok' | 'failed' | 'empty'; observations_seen: number; observations_added: number; duration_ms: number } =>
+    ({ source_id, status, observations_seen: 1, observations_added: 1, duration_ms: 10 });
+
+  it('reports a degraded run as partial and keeps the failed count honest', () => {
+    const aggregate = aggregateOutcomes([outcome('okx', 'failed'), outcome('kraken-futures', 'failed'), outcome('kraken-spot', 'ok'), outcome('coinbase-spot', 'ok'), outcome('mempool-space', 'ok')]);
+    expect(aggregate.status).toBe('partial');
+    expect(aggregate.sourcesOk).toBe(3);
+    expect(aggregate.sourcesFailed).toBe(2);
+    expect(aggregate.detail).toBe('2 of 5 source(s) failed');
+  });
+
+  it('does not let an empty source degrade the run', () => {
+    const aggregate = aggregateOutcomes([outcome('okx', 'ok'), outcome('mempool-space', 'empty')]);
+    expect(aggregate.status).toBe('ok');
+    expect(aggregate.sourcesFailed).toBe(0);
+    expect(aggregate.sourcesEmpty).toBe(1);
+    expect(aggregate.detail).toBeNull();
+  });
+
+  it('counts a run that produced nothing at all as a failure, not as ok', () => {
+    const aggregate = aggregateOutcomes([outcome('okx', 'empty'), outcome('mempool-space', 'empty')]);
+    expect(aggregate.status).toBe('failed');
+    expect(aggregate.sourcesFailed).toBe(0);
+    expect(aggregate.detail).toBe('no source returned an observation');
+  });
+
+  it('reports a total source outage as failed with every source counted', () => {
+    const aggregate = aggregateOutcomes([outcome('okx', 'failed'), outcome('kraken-futures', 'failed')]);
+    expect(aggregate.status).toBe('failed');
+    expect(aggregate.sourcesFailed).toBe(2);
+    expect(aggregate.detail).toBe('2 of 2 source(s) failed');
   });
 });

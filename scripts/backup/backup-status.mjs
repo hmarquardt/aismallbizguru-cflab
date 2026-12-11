@@ -51,8 +51,16 @@ export function assessFreshness({ databases, manifests, now = Date.now(), maxAge
   return { ok: stale.length === 0, stale, report };
 }
 
+// Lists the stored manifests and proves each one is backed by a real SQL object.
+//
+// A manifest is a *claim* about an artifact; the freshness report must not treat a
+// claim as a backup. A manifest whose `.sql` object is missing (an interrupted or
+// partial upload, or a deleted artifact), or whose stored object is a different size
+// than the manifest records, is unusable and excluded from freshness entirely — an
+// orphaned manifest can never establish durable backup freshness.
 export async function loadBackupManifests({ client, prefix = 'd1/' }) {
   const objects = await client.listObjects({ prefix });
+  const byKey = new Map(objects.map(object => [object.key, object]));
   const manifestKeys = objects.filter(object => object.key.endsWith('.manifest.json')).map(object => object.key).sort();
   const entries = [];
   for (const key of manifestKeys) {
@@ -64,9 +72,28 @@ export async function loadBackupManifests({ client, prefix = 'd1/' }) {
     } catch {
       manifest = null;
     }
-    entries.push({ key, size: objects.find(object => object.key === key)?.size ?? null, manifest, problems: manifest ? validateManifest(manifest) : ['manifest is not valid JSON'] });
+    const problems = manifest ? validateManifest(manifest) : ['manifest is not valid JSON'];
+    if (manifest) problems.push(...storedArtifactProblems({ key, manifest, objects: byKey }));
+    entries.push({ key, size: byKey.get(key)?.size ?? null, manifest, problems });
   }
   return entries;
+}
+
+// The artifact a manifest points at, checked against the bucket listing: same key
+// convention (`.manifest.json` -> `.sql`), present, and the recorded byte size.
+export function storedArtifactProblems({ key, manifest, objects }) {
+  const problems = [];
+  const sqlKey = key.replace(/\.manifest\.json$/, '.sql');
+  if (sqlKey === key) return ['manifest key does not end in .manifest.json, so its artifact cannot be located'];
+  const stored = objects instanceof Map ? objects.get(sqlKey) : undefined;
+  if (!stored) return [`no stored SQL object for this manifest (expected ${sqlKey})`];
+  const expected = Number(manifest.bytes);
+  if (!Number.isFinite(expected) || expected <= 0) {
+    problems.push('manifest does not record a usable artifact size');
+  } else if (Number(stored.size) !== expected) {
+    problems.push(`stored SQL object is ${stored.size} bytes but the manifest records ${expected}`);
+  }
+  return problems;
 }
 
 async function main() {

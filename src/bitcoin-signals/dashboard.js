@@ -308,10 +308,35 @@ function renderSettings(data){
   document.getElementById('stale-multiplier').value=rules.stale_multiplier;
   document.getElementById('error-streak').value=rules.error_streak;
   var backup=data.backup||{};
-  document.getElementById('settings-backup').innerHTML='<div><div class="kv-label">Status</div><div class="kv-value">'+(backup.recorded?(backup.ok?badge('verified fresh','ok'):badge('stale or missing','bad')):badge('not recorded','warn'))+'</div></div>'
+  var evidenceLabel=backup.evidence==='workflow'
+    ? 'workflow run '+((backup.workflow&&backup.workflow.run_id)||'unknown')
+      +(Number((backup.workflow&&backup.workflow.run_attempt)||1)>1?' attempt '+backup.workflow.run_attempt:'')
+      +' at '+String((backup.workflow&&backup.workflow.revision)||'').slice(0,12)
+    : (backup.evidence==='manual'?'recorded by an administrator — not machine-verified':'—');
+  var entries = (backup.databases && backup.databases.length)
+    ? backup.databases
+    : (((data.backups_expected||{}).databases)||[]).map(function(name){ return { database: name, status: null, captured_at: null, age_hours: null, verified: null, attempt: null }; });
+  var databaseRows = entries.map(function(entry){
+    var statusBadge = entry.status === 'fresh' ? badge('fresh','ok')
+      : entry.status === 'stale' || entry.status === 'missing' ? badge(entry.status,'bad')
+      : badge('unknown','warn');
+    // A fresh stored capture is not the same as a capture this run proved.
+    var proof = entry.verified === true ? 'proven by this run'
+      : entry.verified === false ? 'not proven by this run'
+      : 'proof not reported';
+    return '<div><div class="kv-label">'+esc(entry.database)+'</div><div class="kv-value">'
+      + statusBadge
+      + ' <span class="muted">' + (entry.captured_at ? when(entry.captured_at)+' ('+age(entry.age_hours)+')' : 'no capture reported')
+      + ' · ' + proof + '</span></div></div>';
+  }).join('');
+  document.getElementById('settings-backup').innerHTML='<div><div class="kv-label">D1 verification</div><div class="kv-value">'+(backup.recorded?(backup.ok?badge('verified','ok'):badge('not verified','bad')):badge('not recorded','warn'))+'</div></div>'
+    +'<div><div class="kv-label">Backups current</div><div class="kv-value">'+(backup.recorded?(backup.durable?badge('yes','ok'):badge('no','bad')):badge('unknown','warn'))+'</div></div>'
+    +'<div><div class="kv-label">Latest attempt</div><div class="kv-value">'+esc(backup.attempt_outcome||'—')+'</div></div>'
     +'<div><div class="kv-label">Checked</div><div class="kv-value">'+(backup.checked_at?when(backup.checked_at)+' ('+age(backup.age_hours)+')':'never')+'</div></div>'
+    +'<div><div class="kv-label">Reported by</div><div class="kv-value">'+esc(evidenceLabel)+'</div></div>'
     +'<div><div class="kv-label">Freshness limit</div><div class="kv-value">'+fmt(backup.max_age_hours||(data.backups_expected&&data.backups_expected.max_age_hours),0)+'h</div></div>'
-    +'<div><div class="kv-label">Databases</div><div class="kv-value">'+esc((data.backups_expected&&data.backups_expected.databases||[]).join(', '))+'</div></div>'
+    +databaseRows
+    +'<div><div class="kv-label">R2 file mirror</div><div class="kv-value">'+esc((backup.mirror&&backup.mirror.note)||'reported separately from this D1 attestation')+'</div></div>'
     +'<div><div class="kv-label">Detail</div><div class="kv-value">'+esc(backup.note||'')+'</div></div>';
 }
 function loadSettings(){

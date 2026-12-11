@@ -18,3 +18,8 @@ GSC_SERVICE_ACCOUNT_JSON=
 # Optional locally: TLS & Cryptographic Readiness Observatory scoped probe token.
 # Generate with: openssl rand -hex 32. Leave empty to exercise fail-closed (503).
 TLS_PROBE_INGEST_TOKEN=
+# Optional locally: authenticates the `production backups` workflow on
+# POST /api/backup/attestation so the Console can attest backup freshness without a
+# backup-bucket credential. Generate with: openssl rand -hex 32. Leave empty to exercise
+# the fail-closed 503 and the report step's "not reported" warning.
+CFLAB_BACKUP_ATTESTATION_TOKEN=

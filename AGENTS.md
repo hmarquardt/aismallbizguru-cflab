@@ -61,6 +61,21 @@ commands are in [DEPLOYMENT.md](docs/DEPLOYMENT.md).
   as a whole still fails if any of them is not fresh and verified. The procedures and
   the retention policy are in [BACKUP-RESTORE.md](docs/BACKUP-RESTORE.md).
 
+  The verified result of that workflow is reported to the Worker on
+  `POST /api/backup/attestation`, authenticated by the Worker Secret
+  `CFLAB_BACKUP_ATTESTATION_TOKEN`. That token exists **only** so the Console can read a
+  result the workflow already produced: it grants no bucket access, and the Worker must
+  never be given the backup-bucket credentials to support dashboard reporting. A database
+  counts as verified only when one artifact is matched by digest and capture time across
+  the export manifest, the isolated restore, the R2 upload record, and the bucket read;
+  `verified === true` plus integrity metadata is required, and the canonical 30-hour window
+  is enforced server-side. Ingestion is keyed by `(workflow_run_id, workflow_run_attempt)`
+  and refuses a report older than the newest stored one in the same statement that inserts,
+  so a retry is a no-op that returns the stored verdict and a replay cannot move the
+  attested state backwards. An unset token degrades to "no attestation" (honest), never to
+  a false "fresh"
+  ([PRODUCTION-HEALTH-2026-12-11.md](docs/PRODUCTION-HEALTH-2026-12-11.md)).
+
 ## Release completion and partial-deployment recovery (required)
 
 A passing validation job, a successful individual Worker upload, or a documented
@@ -238,6 +253,7 @@ Local development and validation are always safe and never deploy:
 | `node scripts/backup/d1-export.mjs --out <dir>` | Export all three databases and write manifests. Read-only against production. |
 | `node scripts/backup/restore-verify.mjs --manifest <m>` | Restore a backup into an isolated local database and verify it. |
 | `node scripts/backup/backup-status.mjs` | Read-only backup freshness report; fails when a backup is stale. |
+| `node scripts/backup/report-attestation.mjs --dir backups` | **Sends** the run's verified result to `POST /api/backup/attestation` (Workflow only; `--dry-run` prints the report). |
 | `node scripts/backup/r2-mirror.mjs --plan` | Plan the append-only file mirror (add `--apply` to copy). Never deletes. |
 | `node scripts/backup/r2-recover.mjs --list-duplicates` | Read-only: which mirrored keys have more than one stored version (i.e. were replaced). |
 | `node scripts/backup/r2-recover.mjs --key <key> --out <dir>` | Recover one file object from the mirror into an isolated directory and verify its digest. Never writes to production. |

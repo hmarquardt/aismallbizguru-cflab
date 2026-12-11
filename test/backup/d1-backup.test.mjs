@@ -4,7 +4,7 @@ import {
   buildDumpSql, canonicalRowHash, orderTablesByDependencies, sqlLiteral,
   backupKeys, buildManifest, compactStamp, inspectExportSql, validateManifest, verifyArtifactAgainstManifest, verifyExport,
 } from '../../scripts/backup/lib.mjs';
-import { assessFreshness } from '../../scripts/backup/backup-status.mjs';
+import { assessFreshness, loadBackupManifests, storedArtifactProblems } from '../../scripts/backup/backup-status.mjs';
 import { PRODUCTION_DATABASES, assertNotProductionTarget, databaseFor } from '../../scripts/backup/restore-verify.mjs';
 import { DATABASES, exportSelectedDatabases } from '../../scripts/backup/d1-export.mjs';
 import { readConfig } from '../../scripts/ci/verify-deployment-target.mjs';
@@ -280,4 +280,58 @@ test('row hashes are order-independent and detect any data change', () => {
   assert.equal(canonicalRowHash(rows), canonicalRowHash([{ n: 1, id: 'a' }, { n: 2, id: 'b' }]));
   assert.notEqual(canonicalRowHash(rows), canonicalRowHash([{ id: 'a', n: 1 }, { id: 'b', n: 3 }]));
   assert.notEqual(canonicalRowHash(rows), canonicalRowHash([{ id: 'a', n: 1 }]));
+});
+
+test('an orphaned manifest cannot establish backup freshness', async () => {
+  const now = Date.parse('2026-10-16T12:00:00.000Z');
+  const database = 'cflab';
+  const stamp = '20261016T030000Z';
+  const manifestKey = `d1/${database}/2026-10-16/${database}-${stamp}.manifest.json`;
+  const sqlKey = `d1/${database}/2026-10-16/${database}-${stamp}.sql`;
+  const manifest = {
+    schema_version: 1, kind: 'd1-export', database, captured_at: '2026-10-16T03:00:00.000Z',
+    format: 'sql', file: `${database}-${stamp}.sql`, bytes: 1024, sha256: 'a'.repeat(64), tables: ['apps'], row_counts: { apps: 4 },
+  };
+  const clientWith = objects => ({
+    bucket: 'cflab-backups',
+    listObjects: async () => objects,
+    getObject: async key => (key === manifestKey ? JSON.stringify(manifest) : null),
+  });
+
+  // The manifest is present, its SQL object is not: not a backup.
+  const orphan = await loadBackupManifests({ client: clientWith([{ key: manifestKey, size: 900 }]) });
+  assert.equal(orphan.length, 1);
+  assert.match(orphan[0].problems.join(' '), /no stored SQL object for this manifest/);
+  const orphanFreshness = assessFreshness({ databases: [database], manifests: orphan, now, maxAgeHours: 30 });
+  assert.equal(orphanFreshness.ok, false);
+  assert.equal(orphanFreshness.report[0].status, 'missing');
+
+  // The SQL object exists at the wrong size: still not a backup.
+  const truncated = await loadBackupManifests({ client: clientWith([{ key: manifestKey, size: 900 }, { key: sqlKey, size: 512 }]) });
+  assert.match(truncated[0].problems.join(' '), /stored SQL object is 512 bytes but the manifest records 1024/);
+  assert.equal(assessFreshness({ databases: [database], manifests: truncated, now, maxAgeHours: 30 }).report[0].status, 'missing');
+
+  // A matching pair is the only thing that counts as fresh.
+  const complete = await loadBackupManifests({ client: clientWith([{ key: manifestKey, size: 900 }, { key: sqlKey, size: 1024 }]) });
+  assert.deepEqual(complete[0].problems, []);
+  assert.equal(assessFreshness({ databases: [database], manifests: complete, now, maxAgeHours: 30 }).report[0].status, 'fresh');
+
+  // A newest orphan must not shadow an older, complete backup either.
+  const olderKey = `d1/${database}/2026-10-15/${database}-20261015T030000Z.manifest.json`;
+  const olderSql = olderKey.replace('.manifest.json', '.sql');
+  const mixed = assessFreshness({
+    databases: [database], now, maxAgeHours: 30,
+    manifests: [orphan[0], { key: olderKey, problems: [], manifest: { ...manifest, captured_at: '2026-10-15T03:00:00.000Z' } }],
+  });
+  assert.equal(mixed.report[0].captured_at, '2026-10-15T03:00:00.000Z');
+  assert.equal(mixed.report[0].status, 'stale');
+  assert.ok(olderSql.endsWith('.sql'));
+});
+
+test('the artifact check names the exact mismatch', () => {
+  const objects = new Map([['d1/cflab/2026-10-16/cflab-x.sql', { key: 'd1/cflab/2026-10-16/cflab-x.sql', size: 10 }]]);
+  assert.deepEqual(storedArtifactProblems({ key: 'd1/cflab/2026-10-16/cflab-x.manifest.json', manifest: { bytes: 10 }, objects }), []);
+  assert.match(storedArtifactProblems({ key: 'd1/cflab/2026-10-16/cflab-x.manifest.json', manifest: { bytes: 11 }, objects }).join(' '), /10 bytes but the manifest records 11/);
+  assert.match(storedArtifactProblems({ key: 'd1/cflab/2026-10-16/cflab-y.manifest.json', manifest: { bytes: 10 }, objects }).join(' '), /no stored SQL object/);
+  assert.match(storedArtifactProblems({ key: 'd1/cflab/2026-10-16/cflab-y.manifest.json', manifest: {}, objects }).join(' '), /no stored SQL object|usable artifact size/);
 });

@@ -63,6 +63,7 @@ beforeEach(async () => {
     bindings.BTC_SIGNALS.prepare('DELETE FROM bs_source_runs'),
     bindings.BTC_SIGNALS.prepare('DELETE FROM bs_collection_runs'),
     bindings.BTC_SIGNALS.prepare('DELETE FROM bs_backup_checks'),
+    bindings.BTC_SIGNALS.prepare('DELETE FROM bs_backup_attestations'),
     bindings.BTC_SIGNALS.prepare('DELETE FROM bs_collection_locks'),
   ]);
   await bindings.ANALYTICS.prepare('DELETE FROM console_job_runs').run();
@@ -295,7 +296,7 @@ describe('job observability', () => {
   it('reports schedules, history and honest gaps for every registered job', async () => {
     const admin = await seedUser(true);
     const body = await (await call('/api/admin/console/jobs', { token: admin.token })).json<{
-      jobs: { id: string; schedule: string; next_run_at: string | null; last_attempt: unknown; last_success_at: string | null;
+      jobs: { id: string; schedule: string; next_run_at: string | null; last_attempt: unknown; last_productive_at: string | null; last_complete_at: string | null;
         history: string; stale: boolean; warnings: string[] }[];
     }>();
     expect(body.jobs).toHaveLength(7);
@@ -308,9 +309,10 @@ describe('job observability', () => {
     const hourly = body.jobs.find(job => job.id === 'signals-hourly')!;
     expect(hourly.history).toBe('recorded');
     expect(hourly.last_attempt).toBeNull();
-    expect(hourly.last_success_at).toBeNull();
+    expect(hourly.last_productive_at).toBeNull();
+    expect(hourly.last_complete_at).toBeNull();
     expect(hourly.next_run_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:07:00\.000Z$/);
-    expect(hourly.warnings).toContain('No successful run recorded');
+    expect(hourly.warnings).toContain('No run has added data yet');
     const analytics = body.jobs.find(job => job.id === 'analytics-maintenance')!;
     expect(analytics.history).toBe('recorded');
     expect(analytics.next_run_at).toMatch(/:17:00\.000Z$/);
@@ -320,7 +322,7 @@ describe('job observability', () => {
     expect(search.history).toBe('recorded');
     expect(search.schedule).toBe('17 * * * *');
     expect(search.next_run_at).toMatch(/:17:00\.000Z$/);
-    expect(search.warnings).toContain('No successful run recorded');
+    expect(search.warnings).toContain('No run has added data yet');
     const backup = body.jobs.find(job => job.id === 'backup-workflow')!;
     expect(backup.history).toBe('external');
     expect(backup.next_run_at).toMatch(/:37:00\.000Z$/);
@@ -340,14 +342,74 @@ describe('job observability', () => {
         .bind(new Date(Date.parse(recent) + 60_000).toISOString(), new Date(Date.parse(recent) + 61_000).toISOString()),
     ]);
     const body = await (await call('/api/admin/console/jobs', { token: admin.token })).json<{
-      jobs: { id: string; last_attempt: { status: string } | null; last_success_at: string | null; stale: boolean; warnings: string[] }[];
+      jobs: { id: string; last_attempt: { status: string } | null; last_productive_at: string | null; stale: boolean; warnings: string[] }[];
     }>();
     const hourly = body.jobs.find(job => job.id === 'signals-hourly')!;
-    expect(hourly.last_success_at).toBe(recent);
+    expect(hourly.last_productive_at).toBe(recent);
     expect(hourly.stale).toBe(false);
     const daily = body.jobs.find(job => job.id === 'signals-daily')!;
     expect(daily.last_attempt?.status).toBe('failed');
     expect(daily.warnings).toContain('Last attempt failed');
+  });
+
+  it('treats a partial run as a degraded success instead of "no successful run recorded"', async () => {
+    const admin = await seedUser(true);
+    const recent = new Date(Date.now() - 5 * 60_000).toISOString();
+    const lastComplete = new Date(Date.now() - 8 * 86_400_000).toISOString();
+    await bindings.BTC_SIGNALS.batch([
+      bindings.BTC_SIGNALS.prepare(
+        `INSERT INTO bs_collection_runs (id, job, trigger, started_at, finished_at, status, sources_total, sources_ok, sources_failed, observations_added, detail)
+         VALUES ('console-test-partial', 'hourly', 'cron', ?, ?, 'partial', 5, 3, 2, 5, '2 of 5 source(s) failed')`)
+        .bind(recent, new Date(Date.parse(recent) + 2000).toISOString()),
+      bindings.BTC_SIGNALS.prepare(
+        `INSERT INTO bs_collection_runs (id, job, trigger, started_at, finished_at, status, sources_total, sources_ok, observations_added)
+         VALUES ('console-test-complete', 'hourly', 'cron', ?, ?, 'ok', 5, 5, 8)`)
+        .bind(lastComplete, new Date(Date.parse(lastComplete) + 2000).toISOString()),
+    ]);
+    const body = await (await call('/api/admin/console/jobs', { token: admin.token })).json<{
+      jobs: { id: string; last_productive_at: string | null; last_complete_at: string | null; degraded: boolean; stale: boolean; warnings: string[] }[];
+    }>();
+    const hourly = body.jobs.find(job => job.id === 'signals-hourly')!;
+    // The run collected three of five sources, so the job is alive and degraded —
+    // not dead, which is what "no successful run recorded" used to claim.
+    expect(hourly.last_productive_at).toBe(recent);
+    expect(hourly.last_complete_at).toBe(lastComplete);
+    expect(hourly.degraded).toBe(true);
+    expect(hourly.stale).toBe(false);
+    expect(hourly.warnings).not.toContain('No run has added data yet');
+    expect(hourly.warnings).toContain('Last run was partial: 3 of 5 source(s) collected');
+  });
+
+  it('consolidates failing and stale sources into one warning that names them and their cause', async () => {
+    const admin = await seedUser(true);
+    const recent = new Date(Date.now() - 3 * 60_000).toISOString();
+    const runs = [
+      // A provider rate limit, an upstream edge failure, and a source with no
+      // recent success at all.
+      ['okx', 'failed', 'http_429'], ['kraken-futures', 'failed', 'http_526'],
+      ['kraken-spot', 'ok', null], ['coinbase-spot', 'ok', null], ['mempool-space', 'ok', null],
+    ] as const;
+    await bindings.BTC_SIGNALS.prepare(
+      `INSERT INTO bs_collection_runs (id, job, trigger, started_at, finished_at, status, sources_total, sources_ok, sources_failed)
+       VALUES ('console-test-sources', 'hourly', 'cron', ?, ?, 'partial', 5, 3, 2)`)
+      .bind(recent, recent).run();
+    for (const [source, status, code] of runs) {
+      await bindings.BTC_SIGNALS.prepare(
+        `INSERT INTO bs_source_runs (run_id, source_id, status, started_at, finished_at, duration_ms, observations_seen, observations_added, error_code, error_message)
+         VALUES ('console-test-sources', ?, ?, ?, ?, 10, 0, 0, ?, ?)`)
+        .bind(source, status, recent, recent, code, code ? 'the source answered with an error' : null).run();
+    }
+    const overview = await (await call('/api/admin/console/overview', { token: admin.token })).json<{
+      warnings: { severity: string; area: string; message: string }[];
+    }>();
+    const signals = overview.warnings.filter(warning => warning.area === 'signals');
+    expect(signals).toHaveLength(1);
+    // Six sources are enabled for hourly/daily collection (Deribit is disabled by
+    // policy); two failed and the daily treasury source has no run in this seed.
+    expect(signals[0]!.message).toContain('2 of 6 source(s) failing');
+    expect(signals[0]!.message).toContain('okx (provider rate limit)');
+    expect(signals[0]!.message).toContain('kraken-futures (upstream unavailable)');
+    expect(signals[0]!.message).toContain('1 source(s) without new observations: coingecko-treasury');
   });
 });
 
@@ -370,14 +432,29 @@ describe('system view', () => {
     expect(body.backup).toMatchObject({ recorded: false, ok: null });
 
     const now = new Date().toISOString();
+    // A claimed `ok` flag with no per-database capture timestamps is not evidence.
+    // The Console recomputes the verdict instead of trusting the stored flag, so
+    // this row must read as recorded-but-not-verified.
     await bindings.BTC_SIGNALS.prepare(
       `INSERT INTO bs_backup_checks (id, checked_at, source, max_age_hours, ok, report_json, recorded_at, recorded_by_user_id)
-       VALUES ('console-backup', ?, 'console-test', 30, 1, '{"ok":true}', ?, ?)`)
+       VALUES ('console-backup-unverified', ?, 'console-test', 30, 1, '{"ok":true}', ?, ?)`)
       .bind(now, now, admin.id).run();
-    const after = await (await call('/api/admin/console/system', { token: admin.token })).json<{
-      backup: { recorded: boolean; ok: boolean | null; stale: boolean };
+    const claimed = await (await call('/api/admin/console/system', { token: admin.token })).json<{
+      backup: { recorded: boolean; ok: boolean | null; missing: string[] };
     }>();
-    expect(after.backup).toMatchObject({ recorded: true, ok: true, stale: false });
+    expect(claimed.backup).toMatchObject({ recorded: true, ok: false });
+    expect(claimed.backup.missing).toEqual(['cflab', 'cflab-analytics', 'cflab-bitcoin-signals']);
+
+    const report = ['cflab', 'cflab-analytics', 'cflab-bitcoin-signals']
+      .map(database => ({ database, status: 'fresh', captured_at: now }));
+    await bindings.BTC_SIGNALS.prepare(
+      `INSERT INTO bs_backup_checks (id, checked_at, source, max_age_hours, ok, report_json, recorded_at, recorded_by_user_id)
+       VALUES ('console-backup', ?, 'console-test', 30, 1, ?, ?, ?)`)
+      .bind(new Date(Date.parse(now) + 1_000).toISOString(), JSON.stringify(report), now, admin.id).run();
+    const after = await (await call('/api/admin/console/system', { token: admin.token })).json<{
+      backup: { recorded: boolean; ok: boolean | null; stale: boolean; evidence: string };
+    }>();
+    expect(after.backup).toMatchObject({ recorded: true, ok: true, stale: false, evidence: 'manual' });
 
     // The overview stops warning about a missing attestation once one exists.
     const overview = await (await call('/api/admin/console/overview', { token: admin.token })).json<{ warnings: { area: string }[] }>();
@@ -385,3 +462,198 @@ describe('system view', () => {
   });
 });
 
+
+describe('operational vocabulary', () => {
+  async function seedRuns(rows: { id: string; started: string; status: string; added: number; ok: number; failed: number; total?: number }[]) {
+    for (const row of rows) {
+      await bindings.BTC_SIGNALS.prepare(
+        `INSERT INTO bs_collection_runs (id, job, trigger, started_at, finished_at, status, sources_total, sources_ok, sources_failed, observations_added, detail)
+         VALUES (?, 'hourly', 'cron', ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(row.id, row.started, row.started, row.status, row.total ?? 5, row.ok, row.failed, row.added, row.failed ? `${row.failed} of ${row.total ?? 5} source(s) failed` : null).run();
+    }
+  }
+
+  it('separates the last attempt, the last run that added data, and the last fully successful run', async () => {
+    const admin = await seedUser(true);
+    const now = Date.now();
+    const at = (hoursAgo: number) => new Date(now - hoursAgo * 3_600_000).toISOString();
+    await seedRuns([
+      // Newest: failed outright, added nothing.
+      { id: 'r-attempt', started: at(1), status: 'failed', added: 0, ok: 0, failed: 5 },
+      // Before that: partial, but data did arrive.
+      { id: 'r-productive', started: at(2), status: 'partial', added: 5, ok: 3, failed: 2 },
+      // Before that: every source succeeded.
+      { id: 'r-complete', started: at(3), status: 'ok', added: 8, ok: 5, failed: 0 },
+    ]);
+    const body = await (await call('/api/admin/console/jobs', { token: admin.token })).json<{
+      jobs: { id: string; last_attempt: { status: string } | null; last_productive_at: string | null; last_complete_at: string | null; degraded: boolean; warnings: string[] }[];
+    }>();
+    const hourly = body.jobs.find(job => job.id === 'signals-hourly')!;
+    expect(hourly.last_attempt?.status).toBe('failed');
+    expect(hourly.last_productive_at).toBe(at(2));
+    expect(hourly.last_complete_at).toBe(at(3));
+    // The newest attempt failed, so it is not described as a degraded success.
+    expect(hourly.degraded).toBe(false);
+    expect(hourly.warnings).toContain('Last attempt failed');
+  });
+
+  it('does not call a partial run productive when it added nothing', async () => {
+    const admin = await seedUser(true);
+    const recent = new Date(Date.now() - 5 * 60_000).toISOString();
+    await seedRuns([{ id: 'r-empty', started: recent, status: 'partial', added: 0, ok: 0, failed: 5 }]);
+    const body = await (await call('/api/admin/console/jobs', { token: admin.token })).json<{
+      jobs: { id: string; last_productive_at: string | null; warnings: string[] }[];
+    }>();
+    const hourly = body.jobs.find(job => job.id === 'signals-hourly')!;
+    expect(hourly.last_productive_at).toBeNull();
+    expect(hourly.warnings).toContain('No run has added data yet');
+  });
+});
+
+describe('backup telemetry is reported separately from backup state', () => {
+  const TOKEN = 'a'.repeat(48);
+  const SHA = 'b2ed062ade754abb2f183bd9fdec20ab46ee645981150152c920fb7f20d29d95';
+  const DATABASES = ['cflab', 'cflab-analytics', 'cflab-bitcoin-signals'];
+
+  function report({ checkedAt, statuses = {}, problems = [] }: { checkedAt: string; statuses?: Record<string, string>; problems?: string[] }) {
+    return {
+      workflow: { run_id: '48708104487', run_attempt: '1', name: 'production backups', ref: 'refs/heads/main', event: 'schedule' },
+      revision: 'e2e18fe63aa2732b90dde5467c1519a46a5a4545',
+      checked_at: checkedAt, max_age_hours: 30, freshness_ok: true,
+      databases: DATABASES.map(database => ({
+        database, status: statuses[database] ?? 'fresh',
+        captured_at: statuses[database] === 'missing' ? null : checkedAt,
+        bytes: statuses[database] === 'missing' ? null : 20_043_624,
+        rows: statuses[database] === 'missing' ? null : 4_945,
+        sha256: statuses[database] === 'missing' ? null : SHA,
+        verified: statuses[database] !== 'missing',
+        stored: statuses[database] !== 'missing',
+        attempt: statuses[database] === 'missing' ? 'failed' : 'verified',
+        note: null,
+      })),
+      problems,
+    };
+  }
+
+  async function ingest(body: unknown): Promise<void> {
+    const response = await production.fetch(new Request(`${base}/api/backup/attestation`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify(body),
+    }), { ...bindings, CFLAB_BACKUP_ATTESTATION_TOKEN: TOKEN } as unknown as Bindings);
+    expect([200, 201]).toContain(response.status);
+  }
+
+  it('never describes a failed attempt as stale backups when the stored copies are current', async () => {
+    const admin = await seedUser(true);
+    const checkedAt = new Date().toISOString();
+    await ingest(report({ checkedAt, problems: ['cflab-analytics: the upload step skipped this database'] }));
+    const overview = await (await call('/api/admin/console/overview', { token: admin.token })).json<{
+      warnings: { severity: string; area: string; message: string }[];
+    }>();
+    const backup = overview.warnings.filter(warning => warning.area === 'backup');
+    expect(backup).toHaveLength(1);
+    expect(backup[0]!.severity).toBe('warning');
+    expect(backup[0]!.message).toContain('The backups are current, but the latest verification attempt did not pass');
+    expect(backup[0]!.message).not.toMatch(/stale/);
+  });
+
+  it('reports a missing database as a verification error naming it', async () => {
+    const admin = await seedUser(true);
+    const checkedAt = new Date().toISOString();
+    await ingest(report({ checkedAt, statuses: { 'cflab-bitcoin-signals': 'missing' }, problems: ['cflab-bitcoin-signals: the bucket freshness report does not cover this database'] }));
+    const overview = await (await call('/api/admin/console/overview', { token: admin.token })).json<{
+      warnings: { severity: string; area: string; message: string }[];
+    }>();
+    const backup = overview.warnings.filter(warning => warning.area === 'backup');
+    expect(backup).toHaveLength(1);
+    expect(backup[0]!.severity).toBe('error');
+    expect(backup[0]!.message).toMatch(/cflab-bitcoin-signals/);
+    expect(backup[0]!.message).toContain('No verified D1 backup inside 30h');
+  });
+
+  it('reports an aged-out record as stale backups and shows the evidence age', async () => {
+    const admin = await seedUser(true);
+    // Recorded 40h ago with captures 40h old: verified then, stale now.
+    const checkedAt = new Date(Date.now() - 40 * 3_600_000).toISOString();
+    await bindings.BTC_SIGNALS.prepare(
+      `INSERT INTO bs_backup_attestations
+         (id, workflow_run_id, workflow_run_attempt, workflow_name, workflow_ref, workflow_event, git_revision,
+          checked_at, recorded_at, max_age_hours, ok, is_partial, durable, attempt_outcome, freshness_ok, report_json, problems_json)
+       VALUES ('gh-run-old-1', '111', 1, 'production backups', 'refs/heads/main', 'schedule', 'e2e18fe63aa2732b90dde5467c1519a46a5a4545',
+          ?, ?, 30, 1, 0, 1, 'complete', 1, ?, '[]')`)
+      .bind(checkedAt, checkedAt, JSON.stringify(DATABASES.map(database => ({
+        database, status: 'fresh', captured_at: checkedAt, bytes: 20_043_624, rows: 4_945, sha256: SHA,
+        verified: true, stored: true, attempt: 'verified', note: null,
+      }))))
+      .run();
+    const overview = await (await call('/api/admin/console/overview', { token: admin.token })).json<{
+      warnings: { severity: string; area: string; message: string }[];
+    }>();
+    const backup = overview.warnings.filter(warning => warning.area === 'backup');
+    expect(backup).toHaveLength(1);
+    expect(backup[0]!.severity).toBe('error');
+    expect(backup[0]!.message).toContain('No verified D1 backup inside 30h');
+    expect(backup[0]!.message).toContain('the backup run may not be reporting');
+  });
+
+  it('states that the R2 file mirror is outside the D1 attestation', async () => {
+    const admin = await seedUser(true);
+    await ingest(report({ checkedAt: new Date().toISOString() }));
+    const system = await (await call('/api/admin/console/system', { token: admin.token })).json<{
+      backup: { mirror: { reported: boolean; note: string }; durable: boolean; attempt_outcome: string };
+    }>();
+    expect(system.backup.mirror.reported).toBe(false);
+    expect(system.backup.mirror.note).toMatch(/separate workflow job/);
+    expect(system.backup.durable).toBe(true);
+    expect(system.backup.attempt_outcome).toBe('complete');
+  });
+});
+
+describe('source failure patterns', () => {
+  // One collection run per attempt, because (run_id, source_id) is the primary key.
+  async function seedSourceRuns(patterns: Record<string, { ok: number; failed: number }>) {
+    const now = Date.now();
+    let attempt = 0;
+    for (const [source, counts] of Object.entries(patterns)) {
+      const total = counts.ok + counts.failed;
+      for (let index = 0; index < total; index += 1) {
+        attempt += 1;
+        const runId = `pattern-run-${source}-${index}`;
+        const started = new Date(now - attempt * 60_000).toISOString();
+        // Failures are the newest attempts, so the source's last status is failed.
+        const failed = index < counts.failed;
+        await bindings.BTC_SIGNALS.prepare(
+          `INSERT INTO bs_collection_runs (id, job, trigger, started_at, finished_at, status, sources_total, sources_ok, sources_failed)
+           VALUES (?, 'hourly', 'cron', ?, ?, ?, 5, ?, ?)`)
+          .bind(runId, started, started, failed ? 'partial' : 'ok', failed ? 4 : 5, failed ? 1 : 0).run();
+        await bindings.BTC_SIGNALS.prepare(
+          `INSERT INTO bs_source_runs (run_id, source_id, status, started_at, finished_at, duration_ms, observations_seen, observations_added, error_code, error_message)
+           VALUES (?, ?, ?, ?, ?, 5, ?, ?, ?, ?)`)
+          .bind(runId, source, failed ? 'failed' : 'ok', started, started, failed ? 0 : 1, failed ? 0 : 1,
+            failed ? 'http_429' : null, failed ? 'the source answered HTTP 429' : null).run();
+      }
+    }
+  }
+
+  it('never calls an intermittently failing provider permanently broken', async () => {
+    const admin = await seedUser(true);
+    await seedSourceRuns({ okx: { ok: 7, failed: 5 }, 'kraken-futures': { ok: 0, failed: 12 } });
+    const overview = await (await call('/api/admin/console/overview', { token: admin.token })).json<{
+      warnings: { area: string; message: string }[];
+    }>();
+    const message = overview.warnings.filter(warning => warning.area === 'signals').map(warning => warning.message).join(' ');
+    expect(message).toContain('okx (provider rate limit; intermittent: 5 of 12 recent attempts failed)');
+    expect(message).toContain('kraken-futures (provider rate limit; all 12 recent attempts failed)');
+  });
+
+  it('reports a mixed history as intermittent rather than persistent', async () => {
+    const admin = await seedUser(true);
+    await seedSourceRuns({ 'mempool-space': { ok: 9, failed: 3 } });
+    const overview = await (await call('/api/admin/console/overview', { token: admin.token })).json<{
+      warnings: { area: string; message: string }[];
+    }>();
+    const message = overview.warnings.filter(warning => warning.area === 'signals').map(warning => warning.message).join(' ');
+    expect(message).toContain('intermittent: 3 of 12 recent attempts failed');
+    expect(message).not.toMatch(/all 12 recent attempts failed.*mempool/);
+  });
+});

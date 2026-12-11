@@ -26,18 +26,37 @@ export interface JobRun {
   finished_at: string | null;
   status: string;
   detail: string | null;
+  sources_total?: number | null;
+  sources_ok?: number | null;
+  sources_failed?: number | null;
+  observations_added?: number | null;
 }
 
 export interface JobView extends JobDefinition {
   next_run_at: string | null;
+  /** The newest recorded run of any outcome: what ran last. */
   last_attempt: JobRun | null;
-  last_success_at: string | null;
+  /**
+   * The newest run that actually added data (`observations_added > 0`).
+   *
+   * This is the liveness question an operator asks — "is data still arriving" —
+   * and it is deliberately not the same question as "did every source succeed". A
+   * partial run that collected 3 of 5 sources is productive, so a job with one
+   * unavailable upstream source is never mistaken for a job that does not work.
+   */
+  last_productive_at: string | null;
+  /** The newest run where every source succeeded (`status = ok`). */
+  last_complete_at: string | null;
+  /** True when the newest attempt was partial: it collected something, not everything. */
+  degraded: boolean;
   last_failure: JobRun | null;
   stale: boolean;
   history: 'recorded' | 'external' | 'unavailable';
   history_error?: string;
   warnings: string[];
 }
+
+
 
 const DAY_MINUTES = 1_440;
 const MAX_SCAN_DAYS = 40;
@@ -98,7 +117,7 @@ export function jobDefinitions(db: D1Database): Promise<JobDefinition[]> {
     .then(result => result.results.map(row => ({ ...row, active: !!row.active })));
 }
 
-interface SignalsRunRow { started_at: string; finished_at: string | null; status: string; detail: string | null }
+interface SignalsRunRow { started_at: string; finished_at: string | null; status: string; detail: string | null; sources_total: number; sources_ok: number; sources_failed: number; observations_added: number }
 interface AnalyticsRunRow { started_at: string; finished_at: string | null; status: string; error_code: string | null }
 
 async function readHistory(env: Bindings, job: JobDefinition): Promise<{ runs: JobRun[]; history: JobView['history']; error?: string }> {
@@ -107,7 +126,8 @@ async function readHistory(env: Bindings, job: JobDefinition): Promise<{ runs: J
     if (job.history_source === 'signals-collection') {
       const key = job.history_key ?? '';
       const { results } = await env.BTC_SIGNALS.prepare(
-        `SELECT started_at, finished_at, status, detail FROM bs_collection_runs
+        `SELECT started_at, finished_at, status, detail, sources_total, sources_ok, sources_failed, observations_added
+         FROM bs_collection_runs
          WHERE job = ? AND trigger = 'cron' ORDER BY started_at DESC LIMIT 10`).bind(key).all<SignalsRunRow>();
       return { runs: results.map(row => ({ ...row })), history: 'recorded' };
     }
@@ -130,21 +150,43 @@ export async function jobViews(env: Bindings, now = new Date()): Promise<{ gener
   const jobs = await Promise.all(definitions.map(async definition => {
     const { runs, history, error } = await readHistory(env, definition);
     const lastAttempt = runs[0] ?? null;
-    const lastSuccess = runs.find(run => run.status === 'ok') ?? null;
-    const lastFailure = runs.find(run => run.status !== 'ok') ?? null;
-    const ageMinutes = lastSuccess ? (now.getTime() - Date.parse(lastSuccess.started_at)) / 60_000 : null;
+    // Three separate questions, answered separately:
+    //   last_attempt      — what ran last (any outcome)
+    //   last_productive   — when data last actually arrived
+    //   last_complete     — when every source last succeeded
+    // Collapsing them is what made eight days of healthy hourly collection look
+    // like a job that had never worked.
+    const productive = (run: JobRun) => {
+      if (run.status !== 'ok' && run.status !== 'partial') return false;
+      const added = run.observations_added;
+      return added === null || added === undefined ? true : added > 0;
+    };
+    const lastProductive = runs.find(productive) ?? null;
+    const lastComplete = runs.find(run => run.status === 'ok') ?? null;
+    const degraded = lastAttempt?.status === 'partial';
+    const lastFailure = runs.find(run => run.status === 'failed') ?? null;
+    const ageMinutes = lastProductive ? (now.getTime() - Date.parse(lastProductive.started_at)) / 60_000 : null;
     const stale = ageMinutes === null ? history === 'recorded' : ageMinutes > definition.stale_after_minutes;
     const warnings: string[] = [];
     if (!parseCron(definition.schedule)) warnings.push('Schedule expression is not supported by the console reader');
-    if (history === 'recorded' && !lastSuccess) warnings.push('No successful run recorded');
-    if (history === 'recorded' && stale && lastSuccess) warnings.push(`Last success is ${Math.round(ageMinutes! / 60)}h old`);
-    if (lastAttempt && lastAttempt.status !== 'ok') warnings.push(`Last attempt ${lastAttempt.status}`);
+    if (history === 'recorded' && !lastProductive) warnings.push('No run has added data yet');
+    if (history === 'recorded' && stale && lastProductive) warnings.push(`Last run that added data is ${Math.round(ageMinutes! / 60)}h old`);
+    if (degraded) {
+      const total = lastAttempt?.sources_total ?? null;
+      const ok = lastAttempt?.sources_ok ?? null;
+      warnings.push(total !== null && ok !== null
+        ? `Last run was partial: ${ok} of ${total} source(s) collected`
+        : 'Last run was partial: at least one source failed');
+    }
+    if (lastAttempt && lastAttempt.status !== 'ok' && lastAttempt.status !== 'partial') warnings.push(`Last attempt ${lastAttempt.status}`);
     if (history === 'unavailable') warnings.push('History table is not available in this deployment yet');
     return {
       ...definition,
       next_run_at: nextCronRun(definition.schedule, now),
       last_attempt: lastAttempt,
-      last_success_at: lastSuccess?.started_at ?? null,
+      last_productive_at: lastProductive?.started_at ?? null,
+      last_complete_at: lastComplete?.started_at ?? null,
+      degraded,
       last_failure: lastFailure,
       stale,
       history,
@@ -152,5 +194,7 @@ export async function jobViews(env: Bindings, now = new Date()): Promise<{ gener
       warnings,
     };
   }));
+
+
   return { generated_at: now.toISOString(), jobs };
 }

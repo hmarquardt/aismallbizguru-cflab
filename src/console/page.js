@@ -322,19 +322,24 @@ const SCRIPT = `
   function renderJobs(data){
     var rows=data.jobs.map(function(job){
       var attempt=job.last_attempt;
+      // "Productive" is when data actually arrived; "complete" is when every source
+      // succeeded. They answer different questions, so they are different columns.
       return [
         '<strong>'+esc(job.name)+'</strong><div class="hint">'+esc(job.description)+'</div>',
         '<code>'+esc(job.schedule)+'</code><div class="hint">'+esc(job.schedule_timezone)+'</div>',
         job.next_run_at?when(job.next_run_at):'<span class="muted">unsupported</span>',
         attempt?when(attempt.started_at)+' '+badge(attempt.status):'<span class="muted">&mdash;</span>',
-        job.last_success_at?when(job.last_success_at):'<span class="muted">never</span>',
+        // One column, two facts: when data last arrived, and when every source last
+        // succeeded. Keeping them adjacent at 8 columns preserves the density budget.
+        (job.last_productive_at?when(job.last_productive_at):'<span class="muted">never</span>')
+          +'<div class="hint">fully successful '+(job.last_complete_at?when(job.last_complete_at):'never')+'</div>',
         duration(attempt),
         job.history==='external'?'<span class="muted">workflow</span>':job.history==='unavailable'?badge('unavailable'):job.stale?badge('stale'):badge('ok'),
         job.warnings.length?esc(job.warnings.join('; ')):'<span class="muted">&mdash;</span>',
       ];
     });
     document.getElementById('jobs').innerHTML=rows.length?panel('Schedules','Cron expressions declared in wrangler.jsonc; history from the owning subsystem.',
-      table(['Job','Schedule','Next expected','Last attempt','Last success','Duration','State','Warnings'],rows,'All active scheduled jobs')):'<p class="muted">No jobs registered.</p>';
+      table(['Job','Schedule','Next expected','Last attempt','Last data added','Duration','State','Warnings'],rows,'All active scheduled jobs')):'<p class="muted">No jobs registered.</p>';
   }
   function loadJobs(){
     return api('/api/admin/console/jobs').then(renderJobs).catch(function(err){ document.getElementById('jobs').innerHTML='<p class="msg msg-error">'+esc(err.message)+'</p>' });
@@ -347,10 +352,23 @@ const SCRIPT = `
       return [esc(db.label),'<code>'+esc(db.binding)+'</code>',badge(db.reachable?'reachable':'unreachable'),fmt(db.tables),fmt(db.indexes),fmt(db.views)];
     }),'Bound D1 databases');
     var backup=data.backup;
+    var verified=(backup.databases||[]).filter(function(d){return d.verified===true});
+    var freshDb=(backup.databases||[]).filter(function(d){return d.status==='fresh'});
+    var notFresh=(backup.databases||[]).filter(function(d){return d.status!=='fresh'}).map(function(d){return d.database});
+    var attemptFailed=backup.attempt_failed||[];
+    var evidence=backup.evidence==='workflow'
+      ? 'reported by workflow run '+esc(backup.workflow&&backup.workflow.run_id||'unknown')
+        +(Number(backup.workflow&&backup.workflow.run_attempt||1)>1?' attempt '+esc(backup.workflow.run_attempt):'')
+        +' at '+esc(String(backup.workflow&&backup.workflow.revision||'').slice(0,12))
+      : (backup.evidence==='manual'?'recorded by an administrator — not machine-verified':'—');
+    // "D1 verification" and "R2 file mirror" are different systems; the card never
+    // lets one imply the other.
     var backupCard='<div class="kv">'+
-      '<div class="card"><div class="card-title">Attestation</div><div class="value">'+(backup.recorded?badge(backup.ok?'ok':'failed'):badge('unavailable'))+'</div><div class="hint">'+(backup.recorded?'checked '+esc(backup.checked_at):'No attestation recorded')+'</div></div>'+
-      '<div class="card"><div class="card-title">Age</div><div class="value">'+(backup.age_hours==null?'&mdash;':fmt(backup.age_hours)+' h')+'</div><div class="hint">limit '+fmt(backup.max_age_hours)+' h</div></div>'+
-      '<div class="card"><div class="card-title">State</div><div class="value">'+(backup.recorded?(backup.stale?'stale':'fresh'):'unknown')+'</div><div class="hint">append-only backup bucket; not bound here</div></div>'+
+      '<div class="card"><div class="card-title">D1 verification</div><div class="value">'+(backup.recorded?badge(backup.ok?'verified':'not verified'):badge('unavailable'))+'</div><div class="hint">'+(backup.recorded?fmt(verified.length)+' of '+fmt((backup.databases||[]).length)+' proven; checked '+esc(backup.checked_at)+'; '+evidence:'No attestation recorded')+'</div></div>'+
+      '<div class="card"><div class="card-title">Backups current</div><div class="value">'+(backup.recorded?badge(backup.durable?'yes':'no'):badge('unknown'))+'</div><div class="hint">'+(backup.recorded?(notFresh.length?'not fresh: '+esc(notFresh.join(', ')):fmt(freshDb.length)+' of '+fmt((backup.databases||[]).length)+' stored captures fresh'):'unknown')+'</div></div>'+
+      '<div class="card"><div class="card-title">Latest attempt</div><div class="value" style="font-size:16px">'+esc(backup.attempt_outcome||'—')+'</div><div class="hint">'+(attemptFailed.length?'did not verify: '+esc(attemptFailed.join(', ')):'every database proven by the last run')+'</div></div>'+
+      '<div class="card"><div class="card-title">Report age</div><div class="value">'+(backup.age_hours==null?'&mdash;':fmt(backup.age_hours)+' h')+'</div><div class="hint">limit '+fmt(backup.max_age_hours)+' h'+(backup.recorded&&backup.stale?' &middot; the report itself is stale':'')+'</div></div>'+
+      '<div class="card"><div class="card-title">R2 file mirror</div><div class="value" style="font-size:16px">separate</div><div class="hint">'+esc((backup.mirror&&backup.mirror.note)||'not reported by this attestation')+'</div></div>'+
       '</div>';
     document.getElementById('system').innerHTML=
       panel('Release','Deployed revision reported by this Worker.',

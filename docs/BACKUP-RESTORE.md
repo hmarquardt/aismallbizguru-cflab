@@ -193,7 +193,43 @@ is gated by the repository variable `CFLAB_BACKUPS_ENABLED == 'true'`:
    backup bucket.
 4. `backup-status.mjs` — fails the run when any of the three databases has no backup
    younger than 30 hours.
-5. **Independence with a failing aggregate status.** The four stages above run with
+5. **Report the verified result to the Worker.** `report-attestation.mjs` reads the
+   run's own artifacts and POSTs one bounded report to
+   `POST /api/backup/attestation`, authenticated by the Worker Secret
+   `CFLAB_BACKUP_ATTESTATION_TOKEN`. This is how the operations Console can attest
+   backup freshness without the Worker ever holding a backup-bucket credential (§5.2).
+
+   A database is reported `verified` only when this run closes the whole loop for **one
+   artifact**, matched by digest and capture time at every step:
+
+   ```text
+   export manifest (digest, capture time, size)
+     -> isolated restore (ok, quick_check, 0 foreign-key violations, artifact digest)
+       -> R2 upload (digest, size, stored keys)
+         -> bucket read (backups/backup-status.json: fresh, same digest/capture time/key)
+   ```
+
+   Missing, unreadable, mismatched or contradictory evidence fails closed for that
+   database with the broken link named — including a missing upload report, a skipped
+   (`--verified-only`) upload, and a freshness check that failed as a whole. A failed
+   attempt over a stored backup that is still fresh is reported as exactly that
+   (`status: fresh`, `verified: false`, `attempt: failed`), so a failed run is never
+   described as stale backups.
+
+   The freshness step writes the machine-readable result to
+   `backups/backup-status.json` and still fails the run when a database is stale. The
+   report step is `if: always()` and `continue-on-error: true` and is deliberately
+   **not** in the final gate, which keeps requiring export, restore, upload and
+   freshness: a reporting problem is a *telemetry* gap (the Console then shows a missing
+   attestation), never a reason to call a healthy backup run failed.
+
+   Ingestion keys on `(workflow_run_id, workflow_run_attempt)` and refuses a report older
+   than the newest stored one **in the same statement that inserts**, so a duplicated or
+   concurrently delivered report is a no-op that returns the stored verdict, while a
+   genuine re-run can record corrected evidence. The canonical 30-hour window is enforced
+   server-side, and the verdict is recomputed with the same rule the Console reads, so a
+   record cannot assert its own success.
+6. **Independence with a failing aggregate status.** The four stages above (1–4) run with
    `continue-on-error` and `if: always()`, and each of them handles its databases
    independently: an export that fails for one database does not stop the other two,
    a restore that fails for one database does not stop the other two from being
@@ -268,6 +304,7 @@ Leave public access **disabled**; do not create a custom domain or r2.dev URL.
 | `CFLAB_BACKUP_SOURCE_R2_ACCESS_KEY_ID` / `…_SECRET_ACCESS_KEY` | R2 API token `cflab-backup-r2-source-read` | **Object Read**, scoped to `cflab-files` only | production reads in the mirror |
 | `CFLAB_BACKUP_R2_ACCESS_KEY_ID` / `…_SECRET_ACCESS_KEY` | R2 API token `cflab-backup-r2-destination` | **Object Read & Write**, scoped to `cflab-backups` only | upload, status, mirror destination, restore reads |
 | `CFLAB_RESTORE_D1_TOKEN` | Cloudflare API token `cflab-restore-d1-write` | **D1: Write** (the dashboard's "D1: Edit"; needed only to create the temporary drill database) | `restore-drill.yml`, manual restores |
+| `CFLAB_BACKUP_ATTESTATION_TOKEN` | GitHub secret **and** Worker Secret (the same value) | none — it authenticates one write path, `POST /api/backup/attestation` | `backup.yml` report step → the Worker |
 | `CFLAB_BACKUP_BUCKET` | repository variable | `cflab-backups` | workflow configuration |
 | `CFLAB_BACKUPS_ENABLED` | repository variable | `true` since 2026-10-16 | gates every backup job |
 
@@ -382,7 +419,31 @@ account, follow §5.1 first.
 
 5. **Enable the schedule** by setting `CFLAB_BACKUPS_ENABLED=true` once step 4 is
    green, so the daily 03:37 UTC run starts.
-6. **Drill.** Run `restore drill` with `mode=prepare` first (downloads, verifies,
+6. **Provision the attestation token** so the Console updates itself after every run.
+   Generate one value (`openssl rand -hex 32`) and store it twice: as the GitHub
+   secret `CFLAB_BACKUP_ATTESTATION_TOKEN` (`gh secret set`) and as the Worker Secret
+   of the same name (`npx wrangler secret put CFLAB_BACKUP_ATTESTATION_TOKEN`). A new
+   Worker Secret creates a new Worker version, so the next gated release reconciles it
+   with `main`. Until it is set, the report step logs a `::warning::` and skips, the
+   route answers `503 attestation_unconfigured`, and the Console honestly reports *no
+   attestation* rather than a false "fresh".
+
+   The full, value-safe procedure (generate into a `0600` file, feed both `gh` and
+   `wrangler` from it, delete it, then verify names only) is
+   [PRODUCTION-HEALTH-2026-12-11.md §6.1](PRODUCTION-HEALTH-2026-12-11.md).
+
+   `CFLAB_ATTESTATION_URL` is optional: unset, empty, and whitespace-only all mean the
+   documented production route. Any other value must be HTTPS, on
+   `cflab.aismallbizguru.com`, on `/api/backup/attestation`, with no credentials, no
+   explicit port and no query or fragment — otherwise the step refuses to send the token
+   at all and says why. Verify with a manual run:
+
+   ```sh
+   gh workflow run backup.yml
+   gh run view --log | grep -i attestation
+   ```
+
+7. **Drill.** Run `restore drill` with `mode=prepare` first (downloads, verifies,
    and restores the newest backup locally, creating nothing), then `mode=execute`
    with `confirm=RESTORE-DRILL` and `database=all` to restore **all three**
    databases into temporary databases, verify the result, and tear them down with
@@ -798,6 +859,7 @@ separate, deliberate task, not a side effect of this phase.
 | Signal | Where | Failure mode |
 | --- | --- | --- |
 | Backup freshness (≤ 30 h) | `backup-status.mjs` in the daily workflow, covering `cflab`, `cflab-analytics`, and `cflab-bitcoin-signals` | red workflow run; the report names the stale or missing database and its age |
+| Backup attestation in the Console | `bs_backup_attestations` (written by the workflow's report step), falling back to the administrator-recorded `bs_backup_checks` | four separate statements: *D1 verification* (`ok`: every database proved restore → upload → stored object), *backups current* (`durable`: a stored capture inside 30 h), *telemetry age* ("No verified D1 backup inside 30 h … the backup run may not be reporting"), and *R2 file mirror* (reported separately, never implied) |
 | Restore proof on every run | `restore-verify.mjs` step | the run stops uploading that database, so a broken export never becomes a stored backup |
 | Per-stage outcome | the workflow summary table plus the final gate step | a stage that did not succeed fails the run, even though the other stages kept going |
 | Statement size in the dump | `statement_budget_bytes` / `max_statement_bytes` / `large_value_count` in the manifest, plus the `NOTE` lines in the export log | a value that needs chunking is visible before it becomes a problem; a statement near the ceiling is a warning that a schema or a data shape changed |

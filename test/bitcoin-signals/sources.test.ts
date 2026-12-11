@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { COLLECTORS, MAX_RESPONSE_BYTES, SourcePayloadError, fetchJsonFromAllowlist, sourceRequestHeaders } from '../../src/bitcoin-signals/sources';
+import { COLLECTORS, MAX_RESPONSE_BYTES, SOURCE_ERROR_CLASS_LABEL, SourcePayloadError, classifySourceError, fetchJsonFromAllowlist, retryAfterSeconds, sourceRequestHeaders } from '../../src/bitcoin-signals/sources';
 
 describe('bounded public-source transport', () => {
   it('rejects untrusted hosts, credentials, ports and protocols before fetching', async () => {
@@ -109,5 +109,83 @@ describe('OKX settlement interval provenance', () => {
     const settled = rows.filter(row => row.series === 'funding_settled_8h');
     expect(settled.map(row => row.value)).toEqual([0.0002, 0.0002, 0.0001]);
     expect(settled.map(row => row.meta?.interval_hours)).toEqual([4, 4, 8]);
+  });
+});
+
+describe('source failure classification', () => {
+  it('separates a provider rate limit, an upstream edge failure, a payload change, and our own defect', () => {
+    // These are the codes production actually recorded on 2026-12-11: OKX 429,
+    // Kraken Futures 526, mempool.space network/shape. An operator needs to know
+    // whose problem each one is before deciding what to do.
+    expect(classifySourceError('http_429')).toBe('rate_limited');
+    for (const code of ['http_526', 'http_502', 'http_503', 'http_521', 'http_522', 'http_523', 'http_524', 'network', 'redirect']) {
+      expect(classifySourceError(code)).toBe('upstream_unavailable');
+    }
+    for (const code of ['shape', 'value', 'api_error', 'content_type', 'too_large']) {
+      expect(classifySourceError(code)).toBe('payload_changed');
+    }
+    for (const code of ['missing_credential', 'source_disabled', 'header_not_allowed']) {
+      expect(classifySourceError(code)).toBe('not_configured');
+    }
+    expect(classifySourceError('unexpected_error')).toBe('internal');
+    expect(classifySourceError(null)).toBeNull();
+    expect(SOURCE_ERROR_CLASS_LABEL.rate_limited).toBe('provider rate limit');
+  });
+});
+
+describe('provider-directed retry', () => {
+  it('honours a short Retry-After exactly once and then answers normally', async () => {
+    let calls = 0;
+    const payload = await fetchJsonFromAllowlist('https://api.exchange.coinbase.com/a', (async () => {
+      calls += 1;
+      if (calls === 1) return new Response('', { status: 429, headers: { 'retry-after': '0' } });
+      return new Response(JSON.stringify({ price: '1' }), { headers: { 'content-type': 'application/json' } });
+    }) as typeof fetch);
+    expect(payload).toEqual({ price: '1' });
+    expect(calls).toBe(2);
+  });
+
+  it('never retries without the provider asking, and never loops', async () => {
+    let calls = 0;
+    await expect(fetchJsonFromAllowlist('https://api.exchange.coinbase.com/a', (async () => {
+      calls += 1;
+      return new Response('', { status: 429 });
+    }) as typeof fetch)).rejects.toMatchObject({ code: 'http_429' });
+    // No Retry-After: report the rate limit instead of hammering the provider.
+    expect(calls).toBe(1);
+
+    calls = 0;
+    await expect(fetchJsonFromAllowlist('https://api.exchange.coinbase.com/a', (async () => {
+      calls += 1;
+      return new Response('', { status: 429, headers: { 'retry-after': '0' } });
+    }) as typeof fetch)).rejects.toMatchObject({ code: 'http_429' });
+    // One retry at most, even when the provider keeps asking.
+    expect(calls).toBe(2);
+  });
+
+  it('does not retry a long or non-numeric Retry-After and never retries a non-retryable status', async () => {
+    for (const header of ['120', 'Wed, 21 Oct 2026 07:28:00 GMT', 'later']) {
+      let calls = 0;
+      await expect(fetchJsonFromAllowlist('https://api.exchange.coinbase.com/a', (async () => {
+        calls += 1;
+        return new Response('', { status: 429, headers: { 'retry-after': header } });
+      }) as typeof fetch)).rejects.toMatchObject({ code: 'http_429' });
+      expect(calls).toBe(1);
+    }
+    let calls = 0;
+    await expect(fetchJsonFromAllowlist('https://api.exchange.coinbase.com/a', (async () => {
+      calls += 1;
+      return new Response('', { status: 526, headers: { 'retry-after': '0' } });
+    }) as typeof fetch)).rejects.toMatchObject({ code: 'http_526' });
+    expect(calls).toBe(1);
+  });
+
+  it('parses only a bounded delta-seconds Retry-After', () => {
+    expect(retryAfterSeconds('0')).toBe(0);
+    expect(retryAfterSeconds('5')).toBe(5);
+    expect(retryAfterSeconds('6')).toBeNull();
+    expect(retryAfterSeconds('-1')).toBeNull();
+    expect(retryAfterSeconds('')).toBeNull();
+    expect(retryAfterSeconds(null)).toBeNull();
   });
 });

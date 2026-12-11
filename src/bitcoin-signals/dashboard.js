@@ -308,10 +308,26 @@ function renderSettings(data){
   document.getElementById('stale-multiplier').value=rules.stale_multiplier;
   document.getElementById('error-streak').value=rules.error_streak;
   var backup=data.backup||{};
+  var evidenceLabel=backup.evidence==='workflow'
+    ? 'workflow run '+((backup.workflow&&backup.workflow.run_id)||'unknown')+' at '+String((backup.workflow&&backup.workflow.revision)||'').slice(0,12)
+    : (backup.evidence==='manual'?'recorded by an administrator':'—');
+  var entries = (backup.databases && backup.databases.length)
+    ? backup.databases
+    : (((data.backups_expected||{}).databases)||[]).map(function(name){ return { database: name, status: null, captured_at: null, age_hours: null, verified: null }; });
+  var databaseRows = entries.map(function(entry){
+    var statusBadge = entry.status === 'fresh' ? badge('fresh','ok')
+      : entry.status === 'stale' || entry.status === 'missing' ? badge(entry.status,'bad')
+      : badge('unknown','warn');
+    return '<div><div class="kv-label">'+esc(entry.database)+'</div><div class="kv-value">'
+      + statusBadge
+      + ' <span class="muted">' + (entry.captured_at ? when(entry.captured_at)+' ('+age(entry.age_hours)+')' : 'no capture reported')
+      + (entry.verified === false ? ' · isolated restore failed' : '') + '</span></div></div>';
+  }).join('');
   document.getElementById('settings-backup').innerHTML='<div><div class="kv-label">Status</div><div class="kv-value">'+(backup.recorded?(backup.ok?badge('verified fresh','ok'):badge('stale or missing','bad')):badge('not recorded','warn'))+'</div></div>'
     +'<div><div class="kv-label">Checked</div><div class="kv-value">'+(backup.checked_at?when(backup.checked_at)+' ('+age(backup.age_hours)+')':'never')+'</div></div>'
+    +'<div><div class="kv-label">Reported by</div><div class="kv-value">'+esc(evidenceLabel)+'</div></div>'
     +'<div><div class="kv-label">Freshness limit</div><div class="kv-value">'+fmt(backup.max_age_hours||(data.backups_expected&&data.backups_expected.max_age_hours),0)+'h</div></div>'
-    +'<div><div class="kv-label">Databases</div><div class="kv-value">'+esc((data.backups_expected&&data.backups_expected.databases||[]).join(', '))+'</div></div>'
+    +databaseRows
     +'<div><div class="kv-label">Detail</div><div class="kv-value">'+esc(backup.note||'')+'</div></div>';
 }
 function loadSettings(){

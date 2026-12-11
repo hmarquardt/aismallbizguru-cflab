@@ -16,6 +16,7 @@ import { signalsPage } from './bitcoin-signals/dashboard';
 import { consoleRoutes } from './routes/console';
 import { consolePage } from './console/page';
 import { tlsAdminRoutes, tlsProbeRoutes } from './tls/api';
+import { backupMachineRoutes } from './backup/api';
 import { tlsReadinessPage } from './tls/dashboard';
 import { publishingAdminRoutes } from './publishing/api';
 import { publishingPage } from './publishing/dashboard';
@@ -71,6 +72,11 @@ export function createApp(adminAuth: MiddlewareHandler<ContextEnv>) {
   // with a scoped Worker Secret token (fails closed when unset).
   app.route('/api/admin/tls', tlsAdminRoutes);
   app.route('/api/tls', tlsProbeRoutes);
+  // Verified backup results arrive from the `production backups` workflow, which
+  // owns the backup-bucket credentials. The Worker holds none: it accepts one
+  // bounded report on /api/backup/attestation (constant-time Bearer check
+  // against CFLAB_BACKUP_ATTESTATION_TOKEN; fails closed when unset).
+  app.route('/api/backup', backupMachineRoutes);
   app.get('/tls-readiness', () => html(tlsReadinessPage()));
   // Publishing Operations Console: administrator-only API under /api/admin/publishing
   // (protected by requireHumanAdmin) and empty-shell HTML page at /publishing.

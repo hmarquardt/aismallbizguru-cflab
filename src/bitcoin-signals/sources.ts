@@ -136,6 +136,34 @@ export class SourcePayloadError extends Error {
   }
 }
 
+// Failure classes an operator can act on. A provider that rate-limits this
+// Worker, an upstream edge that cannot complete TLS, a changed payload, and a
+// defect in our own collector must not look the same on a dashboard: only the
+// last one is ours to fix, and only the first one may be retried at the
+// provider's own requested delay. Nothing here changes what is stored — the
+// specific `error_code` stays on the row; this only explains it.
+export type SourceErrorClass = 'rate_limited' | 'upstream_unavailable' | 'payload_changed' | 'not_configured' | 'internal';
+
+export const SOURCE_ERROR_CLASS_LABEL: Readonly<Record<SourceErrorClass, string>> = {
+  rate_limited: 'provider rate limit',
+  upstream_unavailable: 'upstream unavailable',
+  payload_changed: 'unexpected payload',
+  not_configured: 'not configured',
+  internal: 'collector defect',
+};
+
+export function classifySourceError(code: string | null | undefined): SourceErrorClass | null {
+  if (!code) return null;
+  if (code === 'http_429') return 'rate_limited';
+  // 526/521–524 are produced by the provider's own edge (Cloudflare) when it
+  // cannot reach or validate its origin; 502/503/504 and a transport failure are
+  // the same story from here. None of them is a defect in this collector.
+  if (code === 'network' || code === 'redirect' || /^http_5\d\d$/.test(code)) return 'upstream_unavailable';
+  if (code === 'shape' || code === 'value' || code === 'api_error' || code === 'content_type' || code === 'too_large') return 'payload_changed';
+  if (code === 'missing_credential' || code === 'source_disabled' || code === 'url' || code === 'host_not_allowed' || code === 'header_not_allowed') return 'not_configured';
+  return 'internal';
+}
+
 // Exact hostnames only. A subdomain, suffix, or redirect target is not implicitly
 // trusted: a host outside this set is refused before a request is attempted.
 const SOURCE_HOSTS: Readonly<Record<string, string>> = {
@@ -153,6 +181,24 @@ const AUTH_HEADERS_BY_HOST: Readonly<Record<string, readonly string[]>> = Object
 
 export const MAX_RESPONSE_BYTES = 1_500_000;
 export const SOURCE_TIMEOUT_MS = 8_000;
+// A provider that answers 429 or 503 and states a short `Retry-After` is asking
+// us when to come back, so we wait exactly that long and try once more. A longer
+// or unstated delay is reported instead of turned into a retry loop: reducing
+// request volume is the compliant response to a rate limit, not retrying harder.
+export const MAX_RETRY_AFTER_SECONDS = 5;
+export const MAX_PROVIDER_RETRIES = 1;
+const RETRYABLE_STATUSES = new Set([429, 503]);
+
+// Only the numeric delta-seconds form is honoured. An HTTP-date is a valid
+// `Retry-After`, but turning a wall-clock date into a sleep here would mean
+// guessing, so it is not retried.
+export function retryAfterSeconds(header: string | null): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!/^\d{1,4}$/.test(trimmed)) return null;
+  const seconds = Number(trimmed);
+  return Number.isInteger(seconds) && seconds >= 0 && seconds <= MAX_RETRY_AFTER_SECONDS ? seconds : null;
+}
 
 function object(value: unknown, what: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new SourcePayloadError('shape', `${what} is not a JSON object`);
@@ -229,20 +275,29 @@ export async function fetchJsonFromAllowlist(
     headers[name.toLowerCase()] = value;
   }
   let response: Response;
-  try {
-    // Workers rejects redirect: 'error' (only 'follow' and 'manual' exist), so a
-    // redirect is refused by inspecting the status below instead.
-    response = await fetchImpl(url, {
-      method: 'GET',
-      redirect: 'manual',
-      headers,
-      signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS),
-    });
-  } catch (error) {
-    // Structured, PII-free diagnostic: the transport cause, never the URL or body.
-    const cause = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
-    console.error(JSON.stringify({ event: 'signals_source_fetch_failed', ...(typeof cause === 'string' ? { cause } : {}) }));
-    throw new SourcePayloadError('network', 'the source could not be reached');
+  let attempt = 0;
+  while (true) {
+    try {
+      // Workers rejects redirect: 'error' (only 'follow' and 'manual' exist), so a
+      // redirect is refused by inspecting the status below instead.
+      response = await fetchImpl(url, {
+        method: 'GET',
+        redirect: 'manual',
+        headers,
+        signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS),
+      });
+    } catch (error) {
+      // Structured, PII-free diagnostic: the transport cause, never the URL or body.
+      const cause = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+      console.error(JSON.stringify({ event: 'signals_source_fetch_failed', ...(typeof cause === 'string' ? { cause } : {}) }));
+      throw new SourcePayloadError('network', 'the source could not be reached');
+    }
+    if (!RETRYABLE_STATUSES.has(response.status) || attempt >= MAX_PROVIDER_RETRIES) break;
+    const delay = retryAfterSeconds(response.headers.get('retry-after'));
+    if (delay === null) break;
+    await response.body?.cancel().catch(() => undefined);
+    await new Promise(resolve => setTimeout(resolve, delay * 1000));
+    attempt += 1;
   }
   if (response.status >= 300 && response.status < 400) {
     throw new SourcePayloadError('redirect', 'the source redirected instead of answering directly');

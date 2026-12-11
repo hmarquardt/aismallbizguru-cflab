@@ -9,6 +9,8 @@ import { SERIES, type SeriesKey } from './sources';
 import { basisAnnualized, daysBetween, estimateCarry, isStale, persistenceStats, validateAssumptions, type CarryAssumptions, type FundingSample } from './market';
 import { readSettings } from './alerts';
 import { REPORTABLE_OBSERVATIONS_SQL, SOURCE_POLICY, isSourceEnabled, reportableAlertsSql } from './policy';
+import { classifySourceError, SOURCE_ERROR_CLASS_LABEL, type SourceErrorClass } from './sources';
+import { readBackupEvidence, type BackupDatabaseEvidence } from '../backup/evidence';
 
 export interface ObservationRow {
   source_id: string;
@@ -92,6 +94,9 @@ export interface CollectionSourceView {
   age_hours: number | null;
   last_error_code: string | null;
   last_error_at: string | null;
+  /** Plain-language class of the last error, so an operator knows whose problem it is. */
+  error_class: SourceErrorClass | null;
+  error_class_label: string | null;
   healthy: boolean;
   active: boolean;
   disabled_reason: string | null;
@@ -133,23 +138,27 @@ export async function collectionView(db: D1Database, now = new Date()): Promise<
     if (!isSourceEnabled(source.id) || source.active !== 1) {
       views.push({ source_id: source.id, name: source.name, cadence: source.cadence, tier: source.default_tier,
         active: false, disabled_reason: !isSourceEnabled(source.id) ? policy?.reason ?? 'Source not approved' : 'Source disabled in registry', healthy: false,
-        last_ok_at: null, age_hours: null, last_error_code: null, last_error_at: null });
+        last_ok_at: null, age_hours: null, last_error_code: null, last_error_at: null, error_class: null, error_class_label: null });
       continue;
     }
     if (source.cadence === 'curated') {
-      views.push({ source_id: source.id, name: source.name, cadence: source.cadence, tier: source.default_tier, last_ok_at: null, age_hours: null, last_error_code: null, last_error_at: null, healthy: true, active: true, disabled_reason: null });
+      views.push({ source_id: source.id, name: source.name, cadence: source.cadence, tier: source.default_tier, last_ok_at: null, age_hours: null, last_error_code: null, last_error_at: null, error_class: null, error_class_label: null, healthy: true, active: true, disabled_reason: null });
       continue;
     }
     const age = source.last_ok_at ? ageHours(source.last_ok_at, now) : null;
     const maxAgeHours = (source.cadence === 'hourly' ? 1 : 24) * 3;
     const healthy = age !== null && age <= maxAgeHours;
     if (!healthy) stale += 1;
-    if (source.last_status === 'failed') failing += 1;
+    const failed = source.last_status === 'failed';
+    if (failed) failing += 1;
+    const errorClass = failed ? classifySourceError(source.last_error_code) : null;
     views.push({
       source_id: source.id, name: source.name, cadence: source.cadence, tier: source.default_tier,
       last_ok_at: source.last_ok_at, age_hours: age,
-      last_error_code: source.last_status === 'failed' ? source.last_error_code : null,
-      last_error_at: source.last_status === 'failed' ? source.last_error_at : null,
+      last_error_code: failed ? source.last_error_code : null,
+      last_error_at: failed ? source.last_error_at : null,
+      error_class: errorClass,
+      error_class_label: errorClass ? SOURCE_ERROR_CLASS_LABEL[errorClass] : null,
       healthy,
       active: true, disabled_reason: null,
     });
@@ -610,28 +619,29 @@ export interface BackupView {
   max_age_hours: number | null;
   source: string | null;
   note: string;
+  /** 'workflow' when the `production backups` run reported it, 'manual' when an administrator did. */
+  evidence: 'workflow' | 'manual' | null;
+  partial: boolean;
+  stale: boolean;
+  databases: BackupDatabaseEvidence[];
+  missing: string[];
+  problems: string[];
+  workflow: { run_id: string; name: string; ref: string; event: string; revision: string } | null;
 }
 
-// Backup status is an attested reading of the read-only backup-status report. The
-// Worker has no backup-bucket credential, so "unknown" is reported honestly
-// instead of guessing that a backup exists.
+// Backup status is an attested reading of a verified backup run. The Worker has
+// no backup-bucket credential, so "unknown" is reported honestly instead of
+// guessing that a backup exists. Freshness is recomputed from each database's
+// own capture timestamp by ./backup/evidence, which also merges the automatic
+// workflow record with the administrator-recorded one.
 export async function backupView(db: D1Database, now = new Date()): Promise<BackupView> {
-  const row = await db.prepare('SELECT checked_at, ok, max_age_hours, source, report_json FROM bs_backup_checks ORDER BY checked_at DESC LIMIT 1')
-    .first<{ checked_at: string; ok: number; max_age_hours: number; source: string; report_json: string }>();
-  if (!row) {
-    return { recorded: false, checked_at: null, age_hours: null, ok: null, max_age_hours: null, source: null, note: 'No backup verification has been recorded. Run scripts/backup/backup-status.mjs and record its report in Settings.' };
-  }
-  const age = ageHours(row.checked_at, now);
-  const report = JSON.parse(row.report_json) as { captured_at?: string }[];
-  const fresh = Number(row.ok) === 1 && report.length === 3 && report.every(entry => {
-    const captured = Date.parse(entry.captured_at ?? '');
-    const elapsed = now.getTime() - captured;
-    return Number.isFinite(captured) && elapsed >= 0 && elapsed <= Number(row.max_age_hours) * 3_600_000;
-  });
+  const evidence = await readBackupEvidence(db, now);
   return {
-    recorded: true, checked_at: row.checked_at, age_hours: age, ok: fresh,
-    max_age_hours: Number(row.max_age_hours), source: row.source,
-    note: fresh ? `The attested backups for all three databases are within ${Number(row.max_age_hours)}h.` : 'The attestation is stale or reports a database without a fresh verified backup.',
+    recorded: evidence.recorded, checked_at: evidence.checked_at, age_hours: evidence.age_hours,
+    ok: evidence.ok, max_age_hours: evidence.max_age_hours,
+    source: evidence.source, note: evidence.note, evidence: evidence.evidence,
+    partial: evidence.partial, stale: evidence.stale, databases: evidence.databases,
+    missing: evidence.missing, problems: evidence.problems, workflow: evidence.workflow,
   };
 }
 

@@ -39,6 +39,11 @@ export interface Bindings {
   // TLS_PROBE_INGEST_TOKEN authenticates external TLS probe runners on /api/tls/*.
   // TLS_GITHUB_DISPATCH_TOKEN + TLS_GITHUB_REPO optionally enable workflow_dispatch rescans.
   TLS_PROBE_INGEST_TOKEN?: string;
+  // Authenticates the `production backups` workflow on /api/backup/attestation.
+  // A Worker Secret set outside the repository. The Worker has no backup-bucket
+  // credential and never reads one; this token only lets the workflow report a
+  // result it already produced and verified. See src/backup/api.ts.
+  CFLAB_BACKUP_ATTESTATION_TOKEN?: string;
   TLS_GITHUB_DISPATCH_TOKEN?: string;
   TLS_GITHUB_REPO?: string;
   EMAIL?: EmailBinding;

@@ -108,6 +108,25 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.CFLAB_BACKUP_R2_SECRET_ACCESS_KEY }}
         run: node scripts/backup/backup-status.mjs --max-age-hours 30 --json
 
+      # 5. Report the verified result to the Worker so the operations Console can
+      # attest backup freshness without ever holding a backup-bucket credential.
+      # This step reads the artifacts produced above; it captures, restores,
+      # uploads, and deletes nothing. It never gates the backup itself: a
+      # reporting problem is a telemetry gap (the Console then shows a missing or
+      # stale attestation), not a reason to call a healthy backup run failed.
+      - name: Report the verified backup result
+        id: attest
+        if: always()
+        continue-on-error: true
+        env:
+          CFLAB_BACKUP_ATTESTATION_TOKEN: ${{ secrets.CFLAB_BACKUP_ATTESTATION_TOKEN }}
+          CFLAB_ATTESTATION_URL: ${{ vars.CFLAB_ATTESTATION_URL }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_WORKFLOW_REF: ${{ github.workflow_ref }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/backup/report-attestation.mjs --dir backups
+
       - name: Record the backup run
         if: always()
         run: |
@@ -120,6 +139,7 @@ jobs:
             echo "| restore + verify | ${{ steps.restore.outcome }} |"
             echo "| upload | ${{ steps.upload.outcome }} |"
             echo "| freshness | ${{ steps.freshness.outcome }} |"
+            echo "| attestation report | ${{ steps.attest.outcome }} |"
             echo
             for report in backups/export-report-*.json; do
               [ -e "$report" ] || continue

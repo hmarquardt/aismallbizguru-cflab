@@ -347,10 +347,16 @@ const SCRIPT = `
       return [esc(db.label),'<code>'+esc(db.binding)+'</code>',badge(db.reachable?'reachable':'unreachable'),fmt(db.tables),fmt(db.indexes),fmt(db.views)];
     }),'Bound D1 databases');
     var backup=data.backup;
+    var verified=(backup.databases||[]).filter(function(d){return d.status==='fresh'});
+    var notFresh=(backup.databases||[]).filter(function(d){return d.status!=='fresh'}).map(function(d){return d.database});
+    var evidence=backup.evidence==='workflow'
+      ? 'reported by workflow run '+esc(backup.workflow&&backup.workflow.run_id||'unknown')+' at '+esc(String(backup.workflow&&backup.workflow.revision||'').slice(0,12))
+      : 'recorded by an administrator';
     var backupCard='<div class="kv">'+
-      '<div class="card"><div class="card-title">Attestation</div><div class="value">'+(backup.recorded?badge(backup.ok?'ok':'failed'):badge('unavailable'))+'</div><div class="hint">'+(backup.recorded?'checked '+esc(backup.checked_at):'No attestation recorded')+'</div></div>'+
+      '<div class="card"><div class="card-title">Attestation</div><div class="value">'+(backup.recorded?badge(backup.ok?'ok':'failed'):badge('unavailable'))+'</div><div class="hint">'+(backup.recorded?'checked '+esc(backup.checked_at)+'; '+evidence:'No attestation recorded')+'</div></div>'+
+      '<div class="card"><div class="card-title">Databases verified</div><div class="value">'+(backup.recorded?fmt(verified.length)+'/'+fmt((backup.databases||[]).length):'&mdash;')+'</div><div class="hint">'+(backup.recorded?(notFresh.length?'not fresh: '+esc(notFresh.join(', ')):'capture and isolated restore confirmed'):'unknown')+'</div></div>'+
       '<div class="card"><div class="card-title">Age</div><div class="value">'+(backup.age_hours==null?'&mdash;':fmt(backup.age_hours)+' h')+'</div><div class="hint">limit '+fmt(backup.max_age_hours)+' h</div></div>'+
-      '<div class="card"><div class="card-title">State</div><div class="value">'+(backup.recorded?(backup.stale?'stale':'fresh'):'unknown')+'</div><div class="hint">append-only backup bucket; not bound here</div></div>'+
+      '<div class="card"><div class="card-title">Report age</div><div class="value">'+(backup.recorded?(backup.stale?'stale':'fresh'):'unknown')+'</div><div class="hint">'+(backup.recorded&&backup.ok&&backup.stale?'the report is old, the backups were verified':backup.recorded&&backup.ok===false?'verification failed; see the databases above':'append-only backup bucket; not bound here')+'</div></div>'+
       '</div>';
     document.getElementById('system').innerHTML=
       panel('Release','Deployed revision reported by this Worker.',

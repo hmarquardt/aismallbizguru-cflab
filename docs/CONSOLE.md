@@ -39,7 +39,7 @@ the console only reports what is deployed.
 | Projects | Searchable services with endpoints, access boundary, resources and repository | Seeded registry in the primary D1 |
 | Databases | Allowlisted D1 inventory, schema browser, read-only SQL workbench, CSV export, saved statements | Direct D1 bindings |
 | Jobs | Schedule, next run, last attempt, last success, duration, staleness, warnings | `console_jobs` metadata + `bs_collection_runs` + `console_job_runs` |
-| System | Revision, binding presence, database reachability/size, backup attestation | `DEPLOY_REVISION`, binding presence, D1 catalog, `bs_backup_checks` |
+| System | Revision, binding presence, database reachability/size, backup evidence | `DEPLOY_REVISION`, binding presence, D1 catalog, `bs_backup_attestations` / `bs_backup_checks` |
 
 Tabs load lazily: opening `/` performs the overview queries only, and each other tab
 is fetched the first time it is selected. A tab is never polled.
@@ -125,18 +125,36 @@ staleness threshold). Nothing in the console schedules or triggers a job; the cr
 expressions stay in `wrangler.jsonc`.
 
 * Signals runs are read from `bs_collection_runs` (cron trigger only, newest ten).
+* A **partial** run is a success for liveness and a degradation for completeness, and
+  both facts are reported: `last_success_at` is the newest run that collected anything
+  (`ok` or `partial`), `last_complete_at` is the newest all-sources-`ok` run, and
+  `degraded` says the newest collecting run was partial. Counting only `ok` made a job
+  that had been degraded for eight days (one upstream source permanently unavailable)
+  look identical to a job that had never run.
 * Analytics maintenance records one row per run in `console_job_runs`
   (`migrations-analytics/0003_job_runs.sql`): job, start/finish, status, a small
   JSON summary (sites, purged, duration) and an error name. The write is best effort
   and never changes the maintenance outcome.
 * The backup workflow runs in GitHub Actions, so the console reports its schedule and
-  states that history is recorded by the workflow, not by the Worker. It does not
-  claim a backup succeeded.
+  states that history is recorded by the workflow, not by the Worker. The workflow's
+  verified result reaches the console through `bs_backup_attestations` (see
+  [BACKUP-RESTORE.md](BACKUP-RESTORE.md#4-what-the-scheduled-workflow-does)); the
+  console never claims a backup succeeded that no run reported.
 * Next-run times come from a deliberately small UTC cron reader that supports `*`,
   integer, comma lists and `*/n` for minute and hour, requires `*` for the date
   fields, and returns "unsupported" otherwise instead of guessing.
-* Warnings are derived, not decorative: no success recorded, last success older than
-  the threshold, last attempt failed, or history table unavailable.
+* Warnings are derived, not decorative, and consolidated per area so one condition
+  produces one actionable line:
+  * Bitcoin Signals — a single warning naming each failing source and its class
+    (provider rate limit / upstream unavailable / unexpected payload / not configured
+    / collector defect) plus each source with no new observations;
+  * Jobs — no successful run recorded, last successful collection older than the
+    threshold, last run partial (`3 of 5 source(s) collected`), last attempt failed,
+    or history table unavailable;
+  * Backups — no attestation recorded (info), verification did not pass (error, naming
+    the databases), or the attestation is old while the backups were verified
+    (warning: stale telemetry, not a stale backup);
+  * Databases — a bound database that cannot be reached (error).
 
 ## Performance budget
 

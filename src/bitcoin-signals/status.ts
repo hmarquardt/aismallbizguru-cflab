@@ -9,6 +9,7 @@ import { BITCOIN_SIGNALS, storageHealth, type StorageHealth } from '../projects'
 import { alertsView, backupView, collectionView, type OpenAlert, type BackupView, type CollectionView } from './queries';
 import { readSettings, type AlertRules, type NotificationSettings } from './alerts';
 import { REPORTABLE_OBSERVATIONS_SQL, reportableAlertsSql } from './policy';
+import { BACKUP_DATABASES as BACKUP_DATABASES_SHARED, BACKUP_FRESHNESS_HOURS as BACKUP_FRESHNESS_HOURS_SHARED } from '../backup/evidence';
 
 export interface ProjectStatus {
   generated_at: string;
@@ -32,8 +33,8 @@ export interface ProjectStatus {
   settings: { notifications: NotificationSettings; rules: AlertRules };
 }
 
-export const BACKUP_DATABASES = ['cflab', 'cflab-analytics', 'cflab-bitcoin-signals'] as const;
-export const BACKUP_FRESHNESS_HOURS = 30;
+export const BACKUP_DATABASES = BACKUP_DATABASES_SHARED;
+export const BACKUP_FRESHNESS_HOURS = BACKUP_FRESHNESS_HOURS_SHARED;
 
 export async function projectStatus(env: Bindings, now = new Date()): Promise<ProjectStatus> {
   const db = env.BTC_SIGNALS;

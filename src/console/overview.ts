@@ -9,7 +9,7 @@ import { deploymentIdentity } from '../shared/revision';
 import { databaseForBinding } from '../projects';
 import { CONSOLE_DATABASES, databaseInventory, type DatabaseInventory } from './databases';
 import { jobViews, type JobView } from './jobs';
-import { BACKUP_FRESHNESS_HOURS } from '../bitcoin-signals/status';
+import { emptyBackupEvidence, readBackupEvidence, type BackupEvidence } from '../backup/evidence';
 import { collectionView, type CollectionView } from '../bitcoin-signals/queries';
 
 export interface RegistryEndpoint { id: string; method: string; path: string; access: string; summary: string }
@@ -88,27 +88,13 @@ interface CountRow {
   projects: number; active_projects: number; users: number; administrators: number; sessions: number;
 }
 
-async function backupState(env: Bindings, now: Date): Promise<{
-  recorded: boolean; checked_at: string | null; recorded_at: string | null; ok: boolean | null;
-  max_age_hours: number; age_hours: number | null; stale: boolean;
-}> {
-  const empty = {
-    recorded: false, checked_at: null, recorded_at: null, ok: null,
-    max_age_hours: BACKUP_FRESHNESS_HOURS, age_hours: null, stale: true,
-  };
+async function backupState(env: Bindings, now: Date): Promise<BackupEvidence> {
   try {
-    const row = await env.BTC_SIGNALS.prepare(
-      'SELECT checked_at, recorded_at, ok, max_age_hours FROM bs_backup_checks ORDER BY checked_at DESC LIMIT 1')
-      .first<{ checked_at: string; recorded_at: string; ok: number; max_age_hours: number }>();
-    if (!row) return empty;
-    const age = (now.getTime() - Date.parse(row.checked_at)) / 3_600_000;
-    return {
-      recorded: true, checked_at: row.checked_at, recorded_at: row.recorded_at, ok: !!row.ok,
-      max_age_hours: row.max_age_hours, age_hours: Number.isFinite(age) ? Math.round(age * 10) / 10 : null,
-      stale: !Number.isFinite(age) || age > row.max_age_hours,
-    };
+    return await readBackupEvidence(env.BTC_SIGNALS, now);
   } catch {
-    return empty;
+    // A database that cannot be read is reported as "no evidence", never as a
+    // healthy backup: an unreadable attestation is not an attestation.
+    return emptyBackupEvidence();
   }
 }
 
@@ -171,21 +157,40 @@ function buildOverview(input: OverviewInputs): ConsoleOverview {
   for (const database of input.databaseHealth) {
     if (!database.reachable) warnings.push({ severity: 'error', area: 'database', message: `${database.label} is not reachable` });
   }
-  if (signalsCollection.failing_sources > 0) {
-    warnings.push({ severity: 'warning', area: 'signals', message: `${signalsCollection.failing_sources} Bitcoin Signals source(s) last reported a failure` });
-  }
-  if (signalsCollection.stale_sources > 0) {
-    warnings.push({ severity: 'warning', area: 'signals', message: `${signalsCollection.stale_sources} Bitcoin Signals source(s) are stale` });
+  // One consolidated warning per area instead of one per symptom: an operator
+  // needs to know *which* sources are failing and *whose* problem it is, and a
+  // source that failed and then went stale is one condition, not two alerts.
+  const enabled = signalsCollection.sources.filter(source => source.active && source.cadence !== 'curated');
+  const failing = enabled.filter(source => source.error_class);
+  const stale = enabled.filter(source => !source.healthy);
+  if (failing.length || stale.length) {
+    const named = (list: typeof enabled) => list
+      .map(source => source.error_class_label ? `${source.source_id} (${source.error_class_label})` : source.source_id)
+      .join(', ');
+    const parts: string[] = [];
+    if (failing.length) parts.push(`${failing.length} of ${enabled.length} source(s) failing: ${named(failing)}`);
+    const staleOnly = stale.filter(source => !source.error_class);
+    if (staleOnly.length) parts.push(`${staleOnly.length} source(s) without new observations: ${named(staleOnly)}`);
+    const severity = enabled.length > 0 && failing.length === enabled.length ? 'error' : 'warning';
+    warnings.push({ severity, area: 'signals', message: `Bitcoin Signals: ${parts.join('; ')}` });
   }
   for (const job of jobs) {
     for (const message of job.warnings) warnings.push({ severity: 'warning', area: 'jobs', message: `${job.name}: ${message}` });
   }
+  // "The backups failed" and "nobody told the Console about the backups" are
+  // different problems with different fixes, so they are reported separately.
   if (!backup.recorded) {
     warnings.push({ severity: 'info', area: 'backup', message: 'No backup attestation has been recorded yet' });
   } else if (backup.ok === false) {
-    warnings.push({ severity: 'error', area: 'backup', message: 'The last recorded backup verification did not pass' });
+    warnings.push({
+      severity: 'error', area: 'backup',
+      message: `The last recorded backup verification did not pass: ${backup.note}`,
+    });
   } else if (backup.stale) {
-    warnings.push({ severity: 'warning', area: 'backup', message: `The last backup attestation is older than ${backup.max_age_hours}h` });
+    warnings.push({
+      severity: 'warning', area: 'backup',
+      message: `Backup telemetry is stale, not the backups: the newest verified run reported ${backup.checked_at} (${backup.age_hours}h ago, limit ${backup.max_age_hours}h)`,
+    });
   }
 
   const activity: ActivityEntry[] = [];
@@ -198,6 +203,15 @@ function buildOverview(input: OverviewInputs): ConsoleOverview {
   for (const job of jobs) {
     if (!job.last_attempt) continue;
     activity.push({ at: job.last_attempt.started_at, area: 'Jobs', status: job.last_attempt.status, summary: job.name });
+  }
+  if (backup.recorded && backup.checked_at) {
+    const fresh = backup.databases.filter(database => database.status === 'fresh').length;
+    activity.push({
+      at: backup.checked_at, area: 'Backups', status: backup.ok ? 'ok' : 'failed',
+      summary: backup.evidence === 'workflow'
+        ? `Verified backup run ${backup.workflow?.run_id ?? 'unknown'} at ${backup.workflow?.revision.slice(0, 12) ?? 'unknown'}: ${fresh} of ${backup.databases.length} databases fresh`
+        : `Administrator-recorded backup verification: ${fresh} of ${backup.databases.length} databases fresh`,
+    });
   }
   for (const session of input.recentSessions) {
     activity.push({ at: session.at, area: 'Identity', status: 'session', summary: `Sign-in by ${session.email}` });
@@ -268,7 +282,7 @@ export async function systemView(env: Bindings, now = new Date()): Promise<Conso
     backup,
     notes: [
       'Binding values are never returned; only presence is reported.',
-      'The isolated backup bucket is not bound to this Worker, so backup freshness comes from the recorded attestation.',
+      'The isolated backup bucket is not bound to this Worker, so backup freshness comes from evidence a verified run reported (workflow run id, commit revision, per-database capture timestamps).',
     ],
   };
 }

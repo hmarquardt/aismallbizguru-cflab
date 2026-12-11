@@ -80,7 +80,18 @@ function system() {
     generated_at: '2026-10-26T16:00:00.000Z', worker: 'cflab', revision: 'abc1234',
     bindings: [{ name: 'DB', type: 'D1', configured: true, purpose: 'Primary project database' }, { name: 'COINGECKO_DEMO_API_KEY', type: 'Secret', configured: true, purpose: 'CoinGecko' }],
     databases: databases().databases,
-    backup: { recorded: true, checked_at: '2026-10-26T14:15:00.000Z', recorded_at: '2026-10-26T14:37:00.000Z', ok: true, max_age_hours: 30, age_hours: 1.8, stale: false },
+    backup: {
+      recorded: true, checked_at: '2026-10-26T14:15:00.000Z', recorded_at: '2026-10-26T14:37:00.000Z', ok: true, max_age_hours: 30,
+      age_hours: 1.8, stale: false, evidence: 'workflow', partial: false, missing: [], problems: [], source: 'production backups',
+      workflow: { run_id: '48708104487', name: 'production backups', ref: 'refs/heads/main', event: 'schedule', revision: 'e2e18fe63aa2732b90dde5467c1519a46a5a4545' },
+      databases: [
+        { database: 'cflab', status: 'fresh', captured_at: '2026-10-26T14:10:00.000Z', age_hours: 1.8, bytes: 20043624, rows: 4945, sha256: null, verified: true, note: null },
+        { database: 'cflab-analytics', status: 'fresh', captured_at: '2026-10-26T14:11:00.000Z', age_hours: 1.8, bytes: 4116253, rows: 11234, sha256: null, verified: true, note: null },
+        { database: 'cflab-bitcoin-signals', status: 'fresh', captured_at: '2026-10-26T14:12:00.000Z', age_hours: 1.8, bytes: 9972712, rows: 19161, sha256: null, verified: true, note: null },
+      ],
+      note: 'All 3 databases have a capture inside 30h with a passing isolated restore.',
+    },
+
     notes: ['Binding values are never returned.'],
   };
 }
@@ -283,6 +294,11 @@ test('the system tab shows presence and backup state without any secret value', 
   assert.match(text, /COINGECKO_DEMO_API_KEY/);
   assert.match(text, /configured/);
   assert.match(text, /fresh/);
+  // The card names the workflow run, the revision and how many databases are
+  // actually verified, so "backups are fine" is never an unattributed claim.
+  assert.match(text, /workflow run 48708104487/);
+  assert.match(text, /e2e18fe63aa2/);
+  assert.match(text, /3\/3/);
   assert.match(app.document.getElementById('system-notes').textContent, /Binding values are never returned/);
   app.close();
 });

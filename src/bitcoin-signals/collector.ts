@@ -139,6 +139,28 @@ async function insertObservations(db: D1Database, runId: string, rows: InsertRow
   return added;
 }
 
+// Aggregates the per-source outcomes into the run's own verdict.
+//
+// The distinction that matters operationally: an `empty` source answered and simply
+// had nothing to record (for example no dated contract inside the horizon), so it
+// must not degrade the run; only a real `failed` source may. `ok` is still only
+// reported when at least one source collected something, so "everything returned
+// nothing" is a failure and never a silent success.
+export function aggregateOutcomes(outcomes: SourceOutcome[]): {
+  status: CollectionStatus; sourcesOk: number; sourcesFailed: number; sourcesEmpty: number; detail: string | null;
+} {
+  const sourcesOk = outcomes.filter(outcome => outcome.status === 'ok').length;
+  const sourcesEmpty = outcomes.filter(outcome => outcome.status === 'empty').length;
+  const sourcesFailed = outcomes.filter(outcome => outcome.status === 'failed').length;
+  const status: CollectionStatus = sourcesOk > 0 ? (sourcesFailed > 0 ? 'partial' : 'ok') : 'failed';
+  const detail = sourcesOk === 0 && sourcesFailed === 0
+    ? 'no source returned an observation'
+    : sourcesFailed === 0
+      ? null
+      : `${sourcesFailed} of ${outcomes.length} source(s) failed${sourcesEmpty ? `, ${sourcesEmpty} returned no observations` : ''}`;
+  return { status, sourcesOk, sourcesFailed, sourcesEmpty, detail };
+}
+
 // Runs one collection job. Returns the outcome instead of throwing for an
 // ordinary condition (lease held, interval not elapsed, rate limited); a database
 // failure propagates so the caller can see it.
@@ -240,15 +262,14 @@ export async function runCollectionJob(env: Bindings, job: CollectionJob, option
       await recordSourceRun(db, runId, outcome, sourcesStartedAt, finishedAt);
     }
 
-    const ok = outcomes.filter(outcome => outcome.status === 'ok').length;
-    const failed = outcomes.filter(outcome => outcome.status !== 'ok').length;
-    const status: CollectionStatus = failed === 0 && ok > 0 ? 'ok' : ok > 0 ? 'partial' : 'failed';
+    const aggregate = aggregateOutcomes(outcomes);
     await finishRun(db, runId, {
-      finishedAt: new Date().toISOString(), status,
-      detail: failed === 0 ? null : `${failed} of ${outcomes.length} source(s) failed`,
-      sourcesTotal: outcomes.length, sourcesOk: ok, sourcesFailed: failed,
+      finishedAt: new Date().toISOString(), status: aggregate.status,
+      detail: aggregate.detail,
+      sourcesTotal: outcomes.length, sourcesOk: aggregate.sourcesOk, sourcesFailed: aggregate.sourcesFailed,
       observationsSeen: seen, observationsAdded: added,
     });
+    const { status } = aggregate;
     if (!options.skipAlerts) {
       try {
         await evaluateAlerts(env, { job, now: new Date() });

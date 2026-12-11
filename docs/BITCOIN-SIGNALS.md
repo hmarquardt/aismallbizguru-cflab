@@ -121,6 +121,35 @@ curated), `curated` (a human-entered, attributed source). Every observation row 
 every dashboard card carries its tier; the UI never presents a curated or reported
 figure as machine-measured.
 
+### When a source fails
+
+A failing source never fails the job, the other sources, or retained history, and the
+failure is classified so an operator knows whose problem it is:
+
+| Class | `error_code` | Meaning |
+| --- | --- | --- |
+| `rate_limited` | `http_429` | The provider is throttling this Worker's egress. Reducing request volume is the compliant response; retries are not. |
+| `upstream_unavailable` | `network`, `redirect`, `http_5xx` (including `http_526`, an edge TLS failure at the provider's own edge) | The provider or its CDN could not answer. Not a defect in this collector and not something to route around. |
+| `payload_changed` | `shape`, `value`, `api_error`, `content_type`, `too_large` | The provider answered with something the adapter does not accept. This is the class that usually needs a code change. |
+| `not_configured` | `missing_credential`, `source_disabled`, `url`, `host_not_allowed`, `header_not_allowed` | Configuration or policy, decided before any request is made. |
+| `internal` | anything else | A defect in this collector. |
+
+The stored `error_code` is unchanged; the class is derived on read
+(`classifySourceError` in `src/bitcoin-signals/sources.ts`) and shown in the Console
+warning and the Settings table.
+
+**Retry policy.** A `429` or `503` that carries a numeric `Retry-After` of five seconds
+or less is honoured exactly once — the provider stated when to come back. A longer or
+unstated delay, an HTTP-date, or any other status is reported immediately rather than
+retried: retrying harder does not satisfy a rate limit. No source is ever reached
+through a proxy, an alternate host, a different region, or a credential that is not its
+own.
+
+**Run status.** Only a real failure makes a run `partial`; a source that answered and
+had nothing to record is `empty` and does not degrade the run. `ok` still requires at
+least one source to have collected something, so "everything returned nothing" is
+reported as `failed`.
+
 ## 3. Data model and integrity
 
 `migrations-bitcoin-signals/0001_bitcoin_signals.sql` is additive (`CREATE TABLE`,
@@ -138,7 +167,8 @@ operator approval.
 | `bs_hypotheses` / `bs_evidence_hypotheses` | The six hypotheses and their evidence links |
 | `bs_alerts` / `bs_alert_deliveries` | Deduplicated alerts and delivery history |
 | `bs_settings` | Operator configuration (notifications, thresholds, assumptions) |
-| `bs_backup_checks` | Attested readings of the read-only backup verification |
+| `bs_backup_checks` | Attested readings of the read-only backup verification (administrator-recorded recovery path) |
+| `bs_backup_attestations` | Verified backup results reported by the `production backups` workflow (the automatic path) |
 
 Every observation retains:
 
@@ -285,6 +315,7 @@ API, new credential, migration, service or authentication system is introduced.
 | `POST /api/bitcoin-signals/refresh` | administrator |
 | `POST /api/bitcoin-signals/alerts/:id/ack` | administrator |
 | `POST /api/bitcoin-signals/backup-attestation` | administrator |
+| `POST /api/backup/attestation` | workflow bearer token (`CFLAB_BACKUP_ATTESTATION_TOKEN`) |
 | `GET /api/bitcoin-signals/export?dataset=observations|evidence` | administrator |
 | `GET /api/admin/projects` | administrator |
 | `GET /api/admin/projects/bitcoin-signals/status` | administrator |

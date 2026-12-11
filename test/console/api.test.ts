@@ -63,6 +63,7 @@ beforeEach(async () => {
     bindings.BTC_SIGNALS.prepare('DELETE FROM bs_source_runs'),
     bindings.BTC_SIGNALS.prepare('DELETE FROM bs_collection_runs'),
     bindings.BTC_SIGNALS.prepare('DELETE FROM bs_backup_checks'),
+    bindings.BTC_SIGNALS.prepare('DELETE FROM bs_backup_attestations'),
     bindings.BTC_SIGNALS.prepare('DELETE FROM bs_collection_locks'),
   ]);
   await bindings.ANALYTICS.prepare('DELETE FROM console_job_runs').run();
@@ -349,6 +350,66 @@ describe('job observability', () => {
     expect(daily.last_attempt?.status).toBe('failed');
     expect(daily.warnings).toContain('Last attempt failed');
   });
+
+  it('treats a partial run as a degraded success instead of "no successful run recorded"', async () => {
+    const admin = await seedUser(true);
+    const recent = new Date(Date.now() - 5 * 60_000).toISOString();
+    const lastComplete = new Date(Date.now() - 8 * 86_400_000).toISOString();
+    await bindings.BTC_SIGNALS.batch([
+      bindings.BTC_SIGNALS.prepare(
+        `INSERT INTO bs_collection_runs (id, job, trigger, started_at, finished_at, status, sources_total, sources_ok, sources_failed, detail)
+         VALUES ('console-test-partial', 'hourly', 'cron', ?, ?, 'partial', 5, 3, 2, '2 of 5 source(s) failed')`)
+        .bind(recent, new Date(Date.parse(recent) + 2000).toISOString()),
+      bindings.BTC_SIGNALS.prepare(
+        `INSERT INTO bs_collection_runs (id, job, trigger, started_at, finished_at, status, sources_total, sources_ok)
+         VALUES ('console-test-complete', 'hourly', 'cron', ?, ?, 'ok', 5, 5)`)
+        .bind(lastComplete, new Date(Date.parse(lastComplete) + 2000).toISOString()),
+    ]);
+    const body = await (await call('/api/admin/console/jobs', { token: admin.token })).json<{
+      jobs: { id: string; last_success_at: string | null; last_complete_at: string | null; degraded: boolean; stale: boolean; warnings: string[] }[];
+    }>();
+    const hourly = body.jobs.find(job => job.id === 'signals-hourly')!;
+    // The run collected three of five sources, so the job is alive and degraded —
+    // not dead, which is what "no successful run recorded" used to claim.
+    expect(hourly.last_success_at).toBe(recent);
+    expect(hourly.last_complete_at).toBe(lastComplete);
+    expect(hourly.degraded).toBe(true);
+    expect(hourly.stale).toBe(false);
+    expect(hourly.warnings).not.toContain('No successful run recorded');
+    expect(hourly.warnings).toContain('Last run was partial: 3 of 5 source(s) collected');
+  });
+
+  it('consolidates failing and stale sources into one warning that names them and their cause', async () => {
+    const admin = await seedUser(true);
+    const recent = new Date(Date.now() - 3 * 60_000).toISOString();
+    const runs = [
+      // A provider rate limit, an upstream edge failure, and a source with no
+      // recent success at all.
+      ['okx', 'failed', 'http_429'], ['kraken-futures', 'failed', 'http_526'],
+      ['kraken-spot', 'ok', null], ['coinbase-spot', 'ok', null], ['mempool-space', 'ok', null],
+    ] as const;
+    await bindings.BTC_SIGNALS.prepare(
+      `INSERT INTO bs_collection_runs (id, job, trigger, started_at, finished_at, status, sources_total, sources_ok, sources_failed)
+       VALUES ('console-test-sources', 'hourly', 'cron', ?, ?, 'partial', 5, 3, 2)`)
+      .bind(recent, recent).run();
+    for (const [source, status, code] of runs) {
+      await bindings.BTC_SIGNALS.prepare(
+        `INSERT INTO bs_source_runs (run_id, source_id, status, started_at, finished_at, duration_ms, observations_seen, observations_added, error_code, error_message)
+         VALUES ('console-test-sources', ?, ?, ?, ?, 10, 0, 0, ?, ?)`)
+        .bind(source, status, recent, recent, code, code ? 'the source answered with an error' : null).run();
+    }
+    const overview = await (await call('/api/admin/console/overview', { token: admin.token })).json<{
+      warnings: { severity: string; area: string; message: string }[];
+    }>();
+    const signals = overview.warnings.filter(warning => warning.area === 'signals');
+    expect(signals).toHaveLength(1);
+    // Six sources are enabled for hourly/daily collection (Deribit is disabled by
+    // policy); two failed and the daily treasury source has no run in this seed.
+    expect(signals[0]!.message).toContain('2 of 6 source(s) failing');
+    expect(signals[0]!.message).toContain('okx (provider rate limit)');
+    expect(signals[0]!.message).toContain('kraken-futures (upstream unavailable)');
+    expect(signals[0]!.message).toContain('1 source(s) without new observations: coingecko-treasury');
+  });
 });
 
 
@@ -370,14 +431,29 @@ describe('system view', () => {
     expect(body.backup).toMatchObject({ recorded: false, ok: null });
 
     const now = new Date().toISOString();
+    // A claimed `ok` flag with no per-database capture timestamps is not evidence.
+    // The Console recomputes the verdict instead of trusting the stored flag, so
+    // this row must read as recorded-but-not-verified.
     await bindings.BTC_SIGNALS.prepare(
       `INSERT INTO bs_backup_checks (id, checked_at, source, max_age_hours, ok, report_json, recorded_at, recorded_by_user_id)
-       VALUES ('console-backup', ?, 'console-test', 30, 1, '{"ok":true}', ?, ?)`)
+       VALUES ('console-backup-unverified', ?, 'console-test', 30, 1, '{"ok":true}', ?, ?)`)
       .bind(now, now, admin.id).run();
-    const after = await (await call('/api/admin/console/system', { token: admin.token })).json<{
-      backup: { recorded: boolean; ok: boolean | null; stale: boolean };
+    const claimed = await (await call('/api/admin/console/system', { token: admin.token })).json<{
+      backup: { recorded: boolean; ok: boolean | null; missing: string[] };
     }>();
-    expect(after.backup).toMatchObject({ recorded: true, ok: true, stale: false });
+    expect(claimed.backup).toMatchObject({ recorded: true, ok: false });
+    expect(claimed.backup.missing).toEqual(['cflab', 'cflab-analytics', 'cflab-bitcoin-signals']);
+
+    const report = ['cflab', 'cflab-analytics', 'cflab-bitcoin-signals']
+      .map(database => ({ database, status: 'fresh', captured_at: now }));
+    await bindings.BTC_SIGNALS.prepare(
+      `INSERT INTO bs_backup_checks (id, checked_at, source, max_age_hours, ok, report_json, recorded_at, recorded_by_user_id)
+       VALUES ('console-backup', ?, 'console-test', 30, 1, ?, ?, ?)`)
+      .bind(new Date(Date.parse(now) + 1_000).toISOString(), JSON.stringify(report), now, admin.id).run();
+    const after = await (await call('/api/admin/console/system', { token: admin.token })).json<{
+      backup: { recorded: boolean; ok: boolean | null; stale: boolean; evidence: string };
+    }>();
+    expect(after.backup).toMatchObject({ recorded: true, ok: true, stale: false, evidence: 'manual' });
 
     // The overview stops warning about a missing attestation once one exists.
     const overview = await (await call('/api/admin/console/overview', { token: admin.token })).json<{ warnings: { area: string }[] }>();

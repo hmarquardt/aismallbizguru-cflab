@@ -175,7 +175,11 @@ function assemble(input: {
   const covered = BACKUP_DATABASES.every(database => databases.some(entry => entry.database === database));
   const missing = databases.filter(entry => entry.status === 'missing').map(entry => entry.database);
   const staleDatabases = databases.filter(entry => entry.status === 'stale').map(entry => entry.database);
-  const ok = covered && databases.length > 0 && databases.every(entry => entry.status === 'fresh');
+  // `ok` must agree with the write path (src/backup/attestation.ts deriveVerdict):
+  // a run that reported any problem is not a clean verification, even if every
+  // database it did report looks fresh.
+  const ok = covered && databases.length > 0 && input.problems.length === 0
+    && databases.every(entry => entry.status === 'fresh');
   const age = ageHours(input.checked_at, now);
   const stale = !Number.isFinite(Date.parse(input.checked_at)) || (age !== null && age > maxAgeHours);
   const reasons = [

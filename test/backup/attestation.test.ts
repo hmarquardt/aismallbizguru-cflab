@@ -157,6 +157,16 @@ describe('attestation ingestion behaviour', () => {
     expect((await readBackupEvidence(bindings.BTC_SIGNALS, new Date(Date.parse(capturedAt) + 32 * 3_600_000))).ok).toBe(false);
   });
 
+  it('never reports ok when the run itself reported a problem, even if every listed database looks fresh', async () => {
+    // A contradictory report must fail closed: the stored verdict and the
+    // recomputed view agree that a reported problem means "not verified".
+    const response = await post(report({ problems: ['cflab-analytics: upload not confirmed'] }));
+    expect(await response.json()).toMatchObject({ ok: false, partial: true });
+    const evidence = await readBackupEvidence(bindings.BTC_SIGNALS);
+    expect(evidence.ok).toBe(false);
+    expect(evidence.problems).toEqual(['cflab-analytics: upload not confirmed']);
+  });
+
 describe('attestation validation', () => {
   it('rejects a missing workflow, an unknown field, and a revision that is not a commit SHA', () => {
     expect(validateAttestation({})).toMatchObject({ ok: false, reason: 'invalid_workflow' });

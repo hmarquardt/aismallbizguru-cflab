@@ -97,7 +97,10 @@ jobs:
       # 4. Fail the run when any database has no backup inside the freshness
       # window, so a silent backup outage becomes a red workflow. This runs even
       # when an earlier stage failed: the report is the record of which database is
-      # actually stale.
+      # actually stale. It also writes the machine-readable result to
+      # backups/backup-status.json, which is what the attestation step reads to
+      # prove the stored object — the step's exit code is preserved, so a stale
+      # database still fails the run.
       - name: Report backup freshness
         id: freshness
         continue-on-error: true
@@ -106,7 +109,13 @@ jobs:
           CFLAB_BACKUP_BUCKET: ${{ vars.CFLAB_BACKUP_BUCKET }}
           R2_ACCESS_KEY_ID: ${{ secrets.CFLAB_BACKUP_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.CFLAB_BACKUP_R2_SECRET_ACCESS_KEY }}
-        run: node scripts/backup/backup-status.mjs --max-age-hours 30 --json
+        run: |
+          set +e
+          mkdir -p backups
+          node scripts/backup/backup-status.mjs --max-age-hours 30 --json > backups/backup-status.json
+          status=$?
+          cat backups/backup-status.json
+          exit $status
 
       # 5. Report the verified result to the Worker so the operations Console can
       # attest backup freshness without ever holding a backup-bucket credential.
@@ -122,6 +131,11 @@ jobs:
           CFLAB_BACKUP_ATTESTATION_TOKEN: ${{ secrets.CFLAB_BACKUP_ATTESTATION_TOKEN }}
           CFLAB_ATTESTATION_URL: ${{ vars.CFLAB_ATTESTATION_URL }}
           GITHUB_RUN_ID: ${{ github.run_id }}
+          # A re-run keeps the run id and increments the attempt, so the Worker can
+          # accept corrected evidence from attempt 2 without treating it as a
+          # duplicate of attempt 1.
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_WORKFLOW_NAME: ${{ github.workflow }}
           GITHUB_WORKFLOW_REF: ${{ github.workflow_ref }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_REPOSITORY: ${{ github.repository }}

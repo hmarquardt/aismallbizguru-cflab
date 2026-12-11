@@ -5,22 +5,28 @@
 //
 //   * every field is validated and bounded, and an unknown extra field is
 //     rejected rather than ignored;
-//   * `ok` is recomputed from the per-database capture timestamps and the
-//     isolated-restore outcome, so a report cannot claim success for a database
-//     it did not capture;
-//   * `workflow_run_id` is the idempotency key, so a retried or duplicated
-//     delivery records once;
-//   * a report whose `checked_at` is older than the newest stored report is
-//     refused, so a replayed or delayed delivery cannot move the attestation
-//     backwards.
+//   * the verdict is derived with the same rule the reader uses
+//     (`evaluateEntry` in ./evidence), so a stored verdict and a recomputed
+//     verdict cannot disagree;
+//   * workflow evidence must prove the whole chain — isolated restore, R2 upload,
+//     stored object — with `verified === true` and integrity metadata (digest,
+//     size, row count). "not false" is not evidence;
+//   * `(workflow_run_id, workflow_run_attempt)` is the idempotency key, so a
+//     duplicated delivery of one attempt records once and returns the *stored*
+//     verdict, while a legitimate re-run of the same workflow (a higher
+//     `run_attempt`) may replace its own earlier, corrected evidence;
+//   * ordering and replay protection are one atomic statement: a report that is
+//     older than the newest stored evidence, or from an older attempt of the same
+//     run, is refused rather than written and re-read.
 
-import { BACKUP_DATABASES, BACKUP_EVIDENCE_MAX_AGE_HOURS, type BackupDatabaseStatus } from './evidence';
+import { BACKUP_DATABASES, BACKUP_EVIDENCE_MAX_AGE_HOURS, BACKUP_FRESHNESS_HOURS, evaluateEntry, type AttemptOutcome, type AttemptSummary, type BackupDatabaseStatus } from './evidence';
 
 export const MAX_ATTESTATION_BYTES = 20_000;
 /** How far ahead of this Worker's clock a report timestamp may be. */
 export const ATTESTATION_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
 
 const RUN_ID_PATTERN = /^\d{1,20}$/;
+const RUN_ATTEMPT_PATTERN = /^\d{1,6}$/;
 const REVISION_PATTERN = /^[0-9a-f]{40}$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const ISO_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -33,16 +39,19 @@ export interface AttestationDatabase {
   rows: number | null;
   sha256: string | null;
   verified: boolean | null;
+  stored: boolean | null;
+  attempt: AttemptOutcome | null;
   note: string | null;
 }
 
 export interface AttestationInput {
-  workflow: { run_id: string; name: string; ref: string; event: string };
+  workflow: { run_id: string; run_attempt: string; name: string; ref: string; event: string };
   revision: string;
   checked_at: string;
   max_age_hours: number;
   databases: AttestationDatabase[];
   problems: string[];
+  freshness_ok: boolean | null;
 }
 
 export type AttestationFailure =
@@ -55,6 +64,7 @@ export type AttestationFailure =
   | 'stale_checked_at'
   | 'invalid_max_age_hours'
   | 'incomplete_coverage'
+  | 'insufficient_evidence'
   | 'too_large';
 
 export type AttestationValidation =
@@ -85,11 +95,12 @@ function optionalNumber(value: unknown, max: number): number | null {
   return Math.floor(value);
 }
 
+
 function databaseEntry(value: unknown): AttestationDatabase {
   const entry = record(value);
   if (!entry) throw new AttestationError('invalid_payload', 'each database entry must be an object');
   for (const key of Object.keys(entry)) {
-    if (!['database', 'status', 'captured_at', 'bytes', 'rows', 'sha256', 'verified', 'note'].includes(key)) {
+    if (!['database', 'status', 'captured_at', 'bytes', 'rows', 'sha256', 'verified', 'stored', 'attempt', 'note'].includes(key)) {
       throw new AttestationError('unsupported_field', `unsupported database field: ${key.slice(0, 40)}`);
     }
   }
@@ -107,9 +118,6 @@ function databaseEntry(value: unknown): AttestationDatabase {
     }
     capturedAt = entry.captured_at;
   }
-  if (entry.status === 'fresh' && capturedAt === null) {
-    throw new AttestationError('invalid_payload', 'a fresh database entry must carry captured_at');
-  }
   let sha256: string | null = null;
   if (entry.sha256 !== undefined && entry.sha256 !== null) {
     if (typeof entry.sha256 !== 'string' || !SHA256_PATTERN.test(entry.sha256)) {
@@ -117,22 +125,55 @@ function databaseEntry(value: unknown): AttestationDatabase {
     }
     sha256 = entry.sha256;
   }
-  let verified: boolean | null = null;
-  if (entry.verified !== undefined && entry.verified !== null) {
-    if (typeof entry.verified !== 'boolean') throw new AttestationError('invalid_payload', 'verified must be a boolean');
-    verified = entry.verified;
+  for (const field of ['verified', 'stored'] as const) {
+    if (entry[field] !== undefined && entry[field] !== null && typeof entry[field] !== 'boolean') {
+      throw new AttestationError('invalid_payload', `${field} must be a boolean`);
+    }
+  }
+  const attempt = entry.attempt === undefined || entry.attempt === null
+    ? null
+    : entry.attempt === 'verified' || entry.attempt === 'failed' || entry.attempt === 'not_run'
+      ? entry.attempt
+      : (() => { throw new AttestationError('invalid_payload', 'attempt must be verified, failed, or not_run'); })();
+  const bytes = optionalNumber(entry.bytes, 1_000_000_000);
+  const rows = optionalNumber(entry.rows, 1_000_000_000);
+  // Integrity metadata is mandatory exactly when the entry claims a fresh,
+  // machine-verified artifact: without a digest, a size and a row count,
+  // "the same artifact" has no meaning and the entry cannot be verified.
+  if (entry.status === 'fresh') {
+    const missing: string[] = [];
+    if (capturedAt === null) missing.push('captured_at');
+    if (sha256 === null) missing.push('sha256');
+    if (bytes === null || bytes <= 0) missing.push('bytes');
+    if (rows === null) missing.push('rows');
+    if (missing.length) {
+      throw new AttestationError('insufficient_evidence', `a fresh entry for ${database} is missing ${missing.join(', ')}`);
+    }
+    // `verified` must be stated, but it may be false: a run that failed to
+    // re-prove a database whose stored backup is still fresh reports exactly that
+    // (fresh + stored + verified: false), and the verdict keeps `ok` false while
+    // `durable` stays true. It is never inferred.
+    if (typeof entry.verified !== 'boolean') {
+      throw new AttestationError('insufficient_evidence', `a fresh entry for ${database} must state verified`);
+    }
+    if (entry.stored !== true) {
+      throw new AttestationError('insufficient_evidence', `a fresh entry for ${database} must be stored: true`);
+    }
   }
   return {
     database,
     status: entry.status,
     captured_at: capturedAt,
-    bytes: optionalNumber(entry.bytes, 1_000_000_000),
-    rows: optionalNumber(entry.rows, 1_000_000_000),
+    bytes,
+    rows,
     sha256,
-    verified,
+    verified: typeof entry.verified === 'boolean' ? entry.verified : null,
+    stored: typeof entry.stored === 'boolean' ? entry.stored : null,
+    attempt,
     note: entry.note === undefined || entry.note === null ? null : bounded(entry.note, 'note', 300),
   };
 }
+
 
 
 export function validateAttestation(body: unknown, now = new Date()): AttestationValidation {
@@ -140,19 +181,27 @@ export function validateAttestation(body: unknown, now = new Date()): Attestatio
     const payload = record(body);
     if (!payload) throw new AttestationError('invalid_payload', 'the report must be a JSON object');
     for (const key of Object.keys(payload)) {
-      if (!['workflow', 'revision', 'checked_at', 'max_age_hours', 'databases', 'problems'].includes(key)) {
+      if (!['workflow', 'revision', 'checked_at', 'max_age_hours', 'databases', 'problems', 'freshness_ok'].includes(key)) {
         throw new AttestationError('unsupported_field', `unsupported field: ${key.slice(0, 40)}`);
       }
     }
     const workflow = record(payload.workflow);
     if (!workflow) throw new AttestationError('invalid_workflow', 'workflow must be an object');
     for (const key of Object.keys(workflow)) {
-      if (!['run_id', 'name', 'ref', 'event', 'repository'].includes(key)) {
+      if (!['run_id', 'run_attempt', 'name', 'ref', 'event', 'repository'].includes(key)) {
         throw new AttestationError('unsupported_field', `unsupported workflow field: ${key.slice(0, 40)}`);
       }
     }
     const runId = typeof workflow.run_id === 'string' ? workflow.run_id : String(workflow.run_id ?? '');
     if (!RUN_ID_PATTERN.test(runId)) throw new AttestationError('invalid_workflow', 'workflow.run_id must be a numeric run id');
+    // GitHub keeps one run id across re-runs and increments the attempt, so the
+    // pair is the real identity of a delivery.
+    const runAttempt = workflow.run_attempt === undefined || workflow.run_attempt === null
+      ? '1'
+      : typeof workflow.run_attempt === 'string' ? workflow.run_attempt : String(workflow.run_attempt);
+    if (!RUN_ATTEMPT_PATTERN.test(runAttempt) || Number(runAttempt) < 1) {
+      throw new AttestationError('invalid_workflow', 'workflow.run_attempt must be a positive integer');
+    }
     const revision = typeof payload.revision === 'string' ? payload.revision : '';
     if (!REVISION_PATTERN.test(revision)) throw new AttestationError('invalid_revision', 'revision must be a 40-character lowercase commit SHA');
     if (typeof payload.checked_at !== 'string' || !ISO_PATTERN.test(payload.checked_at) || !Number.isFinite(Date.parse(payload.checked_at))) {
@@ -164,10 +213,16 @@ export function validateAttestation(body: unknown, now = new Date()): Attestatio
     if (-ahead > BACKUP_EVIDENCE_MAX_AGE_HOURS * 3_600_000) {
       throw new AttestationError('stale_checked_at', `checked_at is older than ${BACKUP_EVIDENCE_MAX_AGE_HOURS}h`);
     }
+    // The freshness window is policy, not a report parameter: accepting a wider
+    // one would let a report define its own definition of "fresh".
     const maxAge = Number(payload.max_age_hours);
-    if (!Number.isFinite(maxAge) || maxAge <= 0 || maxAge > 168) {
-      throw new AttestationError('invalid_max_age_hours', 'max_age_hours must be between 0 and 168');
+    if (maxAge !== BACKUP_FRESHNESS_HOURS) {
+      throw new AttestationError('invalid_max_age_hours', `max_age_hours must be the canonical ${BACKUP_FRESHNESS_HOURS}`);
     }
+    if (payload.freshness_ok !== undefined && payload.freshness_ok !== null && typeof payload.freshness_ok !== 'boolean') {
+      throw new AttestationError('invalid_payload', 'freshness_ok must be a boolean');
+    }
+
     if (!Array.isArray(payload.databases)) throw new AttestationError('invalid_payload', 'databases must be an array');
     if (payload.databases.length > 12) throw new AttestationError('invalid_payload', 'databases has too many entries');
     const databases = payload.databases.map(databaseEntry);
@@ -188,11 +243,13 @@ export function validateAttestation(body: unknown, now = new Date()): Attestatio
     const value: AttestationInput = {
       workflow: {
         run_id: runId,
+        run_attempt: runAttempt,
         name: bounded(workflow.name, 'workflow name', 100),
         ref: bounded(workflow.ref, 'workflow ref', 200),
         event: bounded(workflow.event, 'workflow event', 40),
       },
       revision, checked_at: checkedAt, max_age_hours: maxAge, databases, problems,
+      freshness_ok: typeof payload.freshness_ok === 'boolean' ? payload.freshness_ok : null,
     };
     if (JSON.stringify(value.databases).length > MAX_ATTESTATION_BYTES) {
       throw new AttestationError('too_large', 'the report is too large');
@@ -210,8 +267,11 @@ export interface AttestationRecord {
   duplicate: boolean;
   ok: boolean;
   partial: boolean;
+  durable: boolean;
+  attempt_outcome: AttemptSummary;
   checked_at: string;
   workflow_run_id: string;
+  workflow_run_attempt: number;
 }
 
 export interface AttestationStoreResult {
@@ -220,51 +280,102 @@ export interface AttestationStoreResult {
   newest_checked_at: string | null;
 }
 
-// The verdict is derived here, never taken from the report: a database is only
-// fresh when its own capture timestamp is inside the window AND the isolated
-// restore of that capture passed.
-export function deriveVerdict(value: AttestationInput, now = new Date()): { ok: boolean; partial: boolean; reportJson: string } {
-  const window = value.max_age_hours * 3_600_000;
-  const ok = value.databases.every(entry => {
-    if (entry.status !== 'fresh' || entry.verified === false) return false;
-    const captured = Date.parse(entry.captured_at ?? '');
-    if (!Number.isFinite(captured)) return false;
-    const elapsed = now.getTime() - captured;
-    return elapsed >= 0 && elapsed <= window;
-  }) && value.problems.length === 0;
-  return { ok, partial: !ok, reportJson: JSON.stringify(value.databases) };
+export interface Verdict {
+  ok: boolean;
+  partial: boolean;
+  durable: boolean;
+  attempt_outcome: AttemptSummary;
+  reportJson: string;
 }
+
+// The verdict is derived here, never taken from the report. It calls the same
+// `evaluateEntry` rule the reader uses, with the same canonical window, so the
+// stored `ok` and the value the Console recomputes are the same answer by
+// construction rather than by coincidence.
+export function deriveVerdict(value: AttestationInput, now = new Date()): Verdict {
+  const window = BACKUP_FRESHNESS_HOURS;
+  const evaluations = value.databases.map(entry => evaluateEntry({
+    status: entry.status, captured_at: entry.captured_at, bytes: entry.bytes, rows: entry.rows,
+    sha256: entry.sha256, verified: entry.verified, stored: entry.stored,
+  }, now, window, { requireWorkflowProof: true }));
+  const durable = evaluations.length > 0 && evaluations.every(evaluation => evaluation.durable);
+  const ok = durable && evaluations.every(evaluation => evaluation.verified) && value.problems.length === 0;
+  const verifiedCount = evaluations.filter(evaluation => evaluation.verified).length;
+  const failed = value.databases.filter(entry => entry.attempt === 'failed').length;
+  const attemptOutcome: AttemptSummary = failed === 0 && verifiedCount === value.databases.length
+    ? 'complete'
+    : verifiedCount > 0 ? 'degraded' : 'failed';
+  return { ok, partial: !ok, durable, attempt_outcome: attemptOutcome, reportJson: JSON.stringify(value.databases) };
+}
+
+// Ordering and idempotency are one statement, so two concurrent deliveries cannot
+// both pass a "is anything newer?" read. ISO 8601 UTC strings at a fixed precision
+// compare lexicographically, which is why `checked_at` can be compared in SQL, and
+// the UNIQUE (workflow_run_id, workflow_run_attempt) constraint is the final guard
+// behind the NOT EXISTS clause.
+const INSERT_SQL = `INSERT INTO bs_backup_attestations
+   (id, workflow_run_id, workflow_run_attempt, workflow_name, workflow_ref, workflow_event, git_revision,
+    checked_at, recorded_at, max_age_hours, ok, is_partial, durable, attempt_outcome, freshness_ok,
+    report_json, problems_json)
+ SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+  WHERE NOT EXISTS (
+    SELECT 1 FROM bs_backup_attestations
+     WHERE checked_at > ?
+        OR (workflow_run_id = ? AND workflow_run_attempt > ?)
+  )
+ ON CONFLICT (workflow_run_id, workflow_run_attempt) DO NOTHING`;
+
 
 export async function recordWorkflowAttestation(
   db: D1Database, value: AttestationInput, now = new Date(),
 ): Promise<AttestationStoreResult> {
+  const verdict = deriveVerdict(value, now);
+  const recordedAt = now.toISOString();
+  const attempt = Number(value.workflow.run_attempt);
+  const id = `gh-run-${value.workflow.run_id}-${attempt}`;
+  const result = await db.prepare(INSERT_SQL).bind(
+    id, value.workflow.run_id, attempt, value.workflow.name, value.workflow.ref, value.workflow.event, value.revision,
+    value.checked_at, recordedAt, value.max_age_hours, verdict.ok ? 1 : 0, verdict.partial ? 1 : 0,
+    verdict.durable ? 1 : 0, verdict.attempt_outcome, value.freshness_ok === true ? 1 : 0,
+    verdict.reportJson, JSON.stringify(value.problems),
+    // ordering guard: nothing newer may already be stored
+    value.checked_at, value.workflow.run_id, attempt,
+  ).run();
+  if (Number(result.meta.changes ?? 0) > 0) {
+    return {
+      status: 'recorded',
+      record: {
+        id, recorded: true, duplicate: false, ok: verdict.ok, partial: verdict.partial, durable: verdict.durable,
+        attempt_outcome: verdict.attempt_outcome, checked_at: value.checked_at,
+        workflow_run_id: value.workflow.run_id, workflow_run_attempt: attempt,
+      },
+      newest_checked_at: null,
+    };
+  }
+  // Nothing was written: either this exact attempt is already stored (a duplicate
+  // delivery, answered with the verdict that is actually stored) or newer evidence
+  // exists (a delayed or out-of-order report, refused).
+  const stored = await db.prepare(
+    `SELECT id, checked_at, ok, is_partial, durable, attempt_outcome, workflow_run_id, workflow_run_attempt
+     FROM bs_backup_attestations WHERE workflow_run_id = ? AND workflow_run_attempt = ?`)
+    .bind(value.workflow.run_id, attempt)
+    .first<{ id: string; checked_at: string; ok: number; is_partial: number; durable: number; attempt_outcome: string; workflow_run_id: string; workflow_run_attempt: number }>();
+  if (stored) {
+    const storedOutcome: AttemptSummary = stored.attempt_outcome === 'complete' || stored.attempt_outcome === 'degraded'
+      ? stored.attempt_outcome : 'failed';
+    return {
+      status: 'duplicate',
+      record: {
+        id: stored.id, recorded: false, duplicate: true, ok: Number(stored.ok) === 1,
+        partial: Number(stored.is_partial) === 1, durable: Number(stored.durable) === 1,
+        attempt_outcome: storedOutcome, checked_at: stored.checked_at,
+        workflow_run_id: stored.workflow_run_id, workflow_run_attempt: stored.workflow_run_attempt,
+      },
+      newest_checked_at: stored.checked_at,
+    };
+  }
   const newest = await db.prepare('SELECT MAX(checked_at) AS newest FROM bs_backup_attestations')
     .first<{ newest: string | null }>();
-  const newestCheckedAt = newest?.newest ?? null;
-  if (newestCheckedAt && Date.parse(value.checked_at) < Date.parse(newestCheckedAt)) {
-    // A delayed or replayed delivery must not move the attestation backwards.
-    return { status: 'replayed', record: null, newest_checked_at: newestCheckedAt };
-  }
-  const { ok, partial, reportJson } = deriveVerdict(value, now);
-  const recordedAt = now.toISOString();
-  const id = `gh-run-${value.workflow.run_id}`;
-  const result = await db.prepare(
-    `INSERT INTO bs_backup_attestations
-       (id, workflow_run_id, workflow_name, workflow_ref, workflow_event, git_revision,
-        checked_at, recorded_at, max_age_hours, ok, is_partial, report_json, problems_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT (workflow_run_id) DO NOTHING`)
-    .bind(
-      id, value.workflow.run_id, value.workflow.name, value.workflow.ref, value.workflow.event, value.revision,
-      value.checked_at, recordedAt, value.max_age_hours, ok ? 1 : 0, partial ? 1 : 0, reportJson, JSON.stringify(value.problems),
-    ).run();
-  const inserted = Number(result.meta.changes ?? 0) > 0;
-  return {
-    status: inserted ? 'recorded' : 'duplicate',
-    record: {
-      id, recorded: inserted, duplicate: !inserted, ok, partial,
-      checked_at: value.checked_at, workflow_run_id: value.workflow.run_id,
-    },
-    newest_checked_at: newestCheckedAt,
-  };
+  return { status: 'replayed', record: null, newest_checked_at: newest?.newest ?? null };
 }
+

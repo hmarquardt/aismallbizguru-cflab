@@ -77,17 +77,25 @@ backupMachineRoutes.post('/attestation', async c => {
   }
   const stored = await recordWorkflowAttestation(c.env.BTC_SIGNALS, validated.value, now);
   if (stored.status === 'replayed') {
-    // A delayed or replayed delivery never overwrites newer evidence.
+    // A delayed or out-of-order delivery never overwrites newer evidence.
     throw new ApiError(409, 'replayed_report',
       `The report is older than the recorded attestation (${stored.newest_checked_at ?? 'unknown'}); it was not recorded`);
   }
   const record = stored.record!;
+  // A duplicate delivery answers with the verdict that is actually stored, not
+  // with a recomputation, so a retry can never report a different result than an
+  // earlier successful delivery of the same attempt.
   return c.json({
     recorded: record.recorded,
     duplicate: record.duplicate,
+    status: stored.status,
     ok: record.ok,
     partial: record.partial,
+    durable: record.durable,
+    attempt_outcome: record.attempt_outcome,
     checked_at: record.checked_at,
     workflow_run_id: record.workflow_run_id,
+    workflow_run_attempt: record.workflow_run_attempt,
   }, record.recorded ? 201 : 200);
 });
+
